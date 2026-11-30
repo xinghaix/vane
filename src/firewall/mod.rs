@@ -23,6 +23,9 @@ pub const PROTECTED_LOCAL_INPUT_PORTS: &[u16] = &[
     21, 22, 23, 53, 67, 68, 80, 139, 443, 445, 1883, 2375, 2376, 3306, 4000, 5432, 6379, 23456,
 ];
 
+/// 允许在显式开启 `firewall.allow_wan_web_ports = true` 后，仅限 `reverse_proxy` 模块在 WAN INPUT 放行的标准 Web 网关端口
+pub const WEB_GATEWAY_PORTS: &[u16] = &[80, 443];
+
 const SAFE_CMD_PATH: &str = "/usr/sbin:/sbin:/usr/bin:/bin";
 
 pub fn validate_wan_input_port(port: u16, admin_port: u16, zone: &str) -> Result<(), String> {
@@ -30,11 +33,34 @@ pub fn validate_wan_input_port(port: u16, admin_port: u16, zone: &str) -> Result
 }
 
 pub fn validate_wan_input_ports(port: u16, admin_ports: &[u16], zone: &str) -> Result<(), String> {
+    validate_wan_input_ports_for_module(port, admin_ports, zone, "", false)
+}
+
+/// 按所属模块与 `allow_wan_web_ports` 策略校验 WAN INPUT 端口：
+/// - 始终禁止开放管理后台端口（`admin_ports`）及非 80/443 高危端口；
+/// - 仅当 `owner_module == "reverse_proxy"` 且 `allow_wan_web_ports == true` 时允许放行标准 Web 端口 80 / 443；
+/// - 端口转发、内核 DNAT 及反向代理上游目标校验永远不调用豁免分支。
+pub fn validate_wan_input_ports_for_module(
+    port: u16,
+    admin_ports: &[u16],
+    zone: &str,
+    owner_module: &str,
+    allow_wan_web_ports: bool,
+) -> Result<(), String> {
     if zone.eq_ignore_ascii_case("wan") {
         if admin_ports.contains(&port) {
             return Err(format!("安全底线拦截：严禁在 WAN INPUT 直接放行管理后台端口 {}", port));
         }
         if PROTECTED_LOCAL_INPUT_PORTS.contains(&port) {
+            if owner_module == "reverse_proxy" && allow_wan_web_ports && WEB_GATEWAY_PORTS.contains(&port) {
+                return Ok(());
+            }
+            if owner_module == "reverse_proxy" && WEB_GATEWAY_PORTS.contains(&port) {
+                return Err(format!(
+                    "安全底线拦截：严禁在 WAN INPUT 放行路由器本机高危受保护端口 {}（如需由反向代理开放标准 Web 端口 80/443，请在「系统设置 → 防火墙」或 config.toml 中手动开启 allow_wan_web_ports）",
+                    port
+                ));
+            }
             return Err(format!("安全底线拦截：严禁在 WAN INPUT 放行路由器本机高危受保护端口 {}", port));
         }
     }
@@ -711,10 +737,16 @@ impl FirewallManager {
 
     fn validate_rule_defense_in_depth(&self, rule: &FirewallRule) -> Result<(), String> {
         let admin_ports = self.admin_ports.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![23456]);
+        let allow_wan_web_ports = self.cfg.lock().map(|g| g.allow_wan_web_ports).unwrap_or(false);
         match rule {
-            FirewallRule::WanInput { proto, port, .. } => {
+            FirewallRule::WanInput {
+                owner_module,
+                proto,
+                port,
+                ..
+            } => {
                 validate_proto(proto)?;
-                validate_wan_input_ports(*port, &admin_ports, "wan")?;
+                validate_wan_input_ports_for_module(*port, &admin_ports, "wan", owner_module, allow_wan_web_ports)?;
             }
             FirewallRule::KernelDnat {
                 proto,

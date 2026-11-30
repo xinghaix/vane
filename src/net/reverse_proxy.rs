@@ -3,7 +3,7 @@ use crate::{
     config::{cidr_contains, parse_cidr, ReverseProxyConfig, ReverseProxyRule},
     firewall::{FirewallManager, FirewallRule},
     net::{
-        dual_stack::{bind_dual_stack_tcp_with_reuse_port, BanKey, StackMode},
+        dual_stack::{bind_flexible_tcp, BanKey, StackMode},
         listener::{ConnectionQuota, PeerQuota},
         tls_resolver::{CertTable, DynamicCertResolver},
     },
@@ -32,6 +32,23 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken,task::TaskTracker};
 
 pub const HOP_BY_HOP_HEADERS:&[&str]=&["connection","keep-alive","proxy-authenticate","proxy-authorization","te","trailer","trailers","transfer-encoding","upgrade"];
+
+pub fn companion_redirect_fw_rule_name(listener_name: &str) -> String {
+    format!("{listener_name}__http_redirect")
+}
+
+pub(crate) fn format_https_redirect_location(host: &str, path: &str, target_port: u16) -> String {
+    let authority_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if target_port == 443 {
+        format!("https://{authority_host}{path}")
+    } else {
+        format!("https://{authority_host}:{target_port}{path}")
+    }
+}
 
 fn rule_uses_case_insensitive_prefix(rule: &ReverseProxyRule) -> bool {
     rule.auth_gate || !rule.allowed_cidrs.is_empty() || !rule.denied_cidrs.is_empty()
@@ -351,6 +368,7 @@ struct Context {
     stun: Arc<ArcSwap<BTreeMap<String, String>>>,
     peer: SocketAddr,
     sni: Option<String>,
+    is_https: bool,
     auth: Arc<dyn ProxyAuthorization>,
     executor: TrackedExecutor,
     admin_listeners: Arc<Vec<SocketAddr>>,
@@ -401,21 +419,34 @@ pub async fn run_reverse_proxy_with_runtime_options(
     let admin_listeners = Arc::new(options.admin_listeners);
     let fail2ban = options.fail2ban;
     let h2_idle_override = options.h2_idle_timeout;
+    let companion_fw_name = companion_redirect_fw_rule_name(&cfg.name);
     let mut rt = RuleRuntimeStatus {
         name: cfg.name.clone(),
         enabled: cfg.enabled,
         listen_port: cfg.listen_port,
         stack: cfg.stack.clone(),
         proto: "tcp".into(),
+        http_redirect_port: if cfg.listen_mode == "tls_auto" { cfg.http_redirect_port } else { 0 },
+        http_redirect_active: false,
         ..Default::default()
     };
-    if !cfg.enabled{
+    if !cfg.enabled {
         rt.status = "disabled".into();
         update_rule_status(&status_map, rt);
-        return firewall.remove_rule("reverse_proxy",&cfg.name).await;
+        let r1 = firewall.remove_rule("reverse_proxy", &cfg.name).await;
+        let r2 = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+        return r1.and(r2);
     }
-    if cfg.rules.iter().any(|rule|rule.enabled && rule.upstream_tls_mode=="insecure_skip_verify"){crate::logger::log(crate::logger::Level::Warn,"reverse_proxy","此监听器包含显式跳过上游证书校验的规则");}
-    let bound=match bind_dual_stack_tcp_with_reuse_port(cfg.listen_port,StackMode::parse(&cfg.stack),"",options.reuse_port) {
+    if cfg.rules.iter().any(|rule| rule.enabled && rule.upstream_tls_mode == "insecure_skip_verify") {
+        crate::logger::log(crate::logger::Level::Warn, "reverse_proxy", "此监听器包含显式跳过上游证书校验的规则");
+    }
+    let bind_addrs: Vec<IpAddr> = cfg
+        .bind_addresses
+        .iter()
+        .filter_map(|s| s.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .collect();
+    let stack_mode = StackMode::parse(&cfg.stack);
+    let bound = match bind_flexible_tcp(cfg.listen_port, stack_mode, &cfg.bind_interface, &bind_addrs, options.reuse_port) {
         Ok(b) => b,
         Err(e) => {
             let msg = format!("反代监听端口 {} 绑定失败: {}", cfg.listen_port, e);
@@ -425,58 +456,208 @@ pub async fn run_reverse_proxy_with_runtime_options(
             return Err(msg);
         }
     };
-    if cfg.open_wan_firewall {
-        if let Err(error)=firewall.upsert_rule(FirewallRule::WanInput{owner_module:"reverse_proxy".into(),rule_name:cfg.name.clone(),proto:"tcp".into(),port:cfg.listen_port,ipv4:bound.has_v4(),ipv6:bound.has_v6()}).await {
-            let _=firewall.remove_rule("reverse_proxy",&cfg.name).await;
+    if cfg.open_wan_firewall && cfg.listen_mode != "http_plain" && (bound.wan_exposable_v4 || bound.wan_exposable_v6) {
+        if let Err(error) = firewall
+            .upsert_rule(FirewallRule::WanInput {
+                owner_module: "reverse_proxy".into(),
+                rule_name: cfg.name.clone(),
+                proto: "tcp".into(),
+                port: cfg.listen_port,
+                ipv4: bound.wan_exposable_v4,
+                ipv6: bound.wan_exposable_v6,
+            })
+            .await
+        {
+            let _ = firewall.remove_rule("reverse_proxy", &cfg.name).await;
+            let _ = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
             rt.status = "failed".into();
             rt.last_error = error.clone();
             update_rule_status(&status_map, rt);
             return Err(error);
         }
+    } else {
+        let _ = firewall.remove_rule("reverse_proxy", &cfg.name).await;
     }
-    let mut tls=rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(Arc::new(DynamicCertResolver::new(table,cfg.strict_sni)));
-    tls.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];let acceptor=TlsAcceptor::from(Arc::new(tls));
-    let quota=ConnectionQuota::new(cfg.max_concurrent_conns);
+
+    let bound_v4 = bound.has_v4();
+    let bound_v6 = bound.has_v6();
+    let quota = ConnectionQuota::new(cfg.max_concurrent_conns);
     let peer_quota = match options.max_conns_per_peer {
         Some(limit) => PeerQuota::new(limit),
         None => PeerQuota::for_rule_capacity(cfg.max_concurrent_conns),
     };
-    let rules=Arc::new(cfg.rules.clone());let cancel=CancellationToken::new();let _cancel=CancelOnDrop(cancel.clone());
-    rt.bound_v4 = bound.has_v4();
-    rt.bound_v6 = bound.has_v6();
+    let rules = Arc::new(cfg.rules.clone());
+    let cancel = CancellationToken::new();
+    let _cancel = CancelOnDrop(cancel.clone());
+    let redirect_target_port = cfg.effective_redirect_https_port();
+    let mut listeners = tokio::task::JoinSet::new();
+    let mut companion_listeners = tokio::task::JoinSet::new();
+    let mut companion_warning = String::new();
+
+    match cfg.listen_mode.as_str() {
+        "http_redirect" => {
+            let _ = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+            for listener in bound.listeners {
+                listeners.spawn(accept_http_redirect_loop(
+                    listener,
+                    cfg.listen_port,
+                    redirect_target_port,
+                    rules.clone(),
+                    global.clone(),
+                    quota.clone(),
+                    peer_quota.clone(),
+                    fail2ban.clone(),
+                    cancel.clone(),
+                    timeouts,
+                ));
+            }
+        }
+        "http_plain" => {
+            let _ = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+            for listener in bound.listeners {
+                listeners.spawn(accept_http_plain_loop(
+                    listener,
+                    cfg.listen_port,
+                    rules.clone(),
+                    global.clone(),
+                    quota.clone(),
+                    peer_quota.clone(),
+                    fail2ban.clone(),
+                    admin_listeners.clone(),
+                    stun.clone(),
+                    auth.clone(),
+                    cancel.clone(),
+                    timeouts,
+                    h2_idle_override,
+                ));
+            }
+        }
+        _ => {
+            let mut tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(DynamicCertResolver::new(table, cfg.strict_sni)));
+            tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let acceptor = TlsAcceptor::from(Arc::new(tls));
+            for listener in bound.listeners {
+                listeners.spawn(accept_loop(
+                    listener,
+                    cfg.listen_port,
+                    redirect_target_port,
+                    acceptor.clone(),
+                    rules.clone(),
+                    global.clone(),
+                    quota.clone(),
+                    peer_quota.clone(),
+                    fail2ban.clone(),
+                    admin_listeners.clone(),
+                    stun.clone(),
+                    auth.clone(),
+                    cancel.clone(),
+                    timeouts,
+                    h2_idle_override,
+                ));
+            }
+            // 可选伴生 HTTP 跳转端口（如 443 主监听器伴生 80 -> 443 跳转）：故障严格隔离，绝不拖垮主 HTTPS 服务
+            if cfg.http_redirect_port != 0 {
+                match bind_flexible_tcp(cfg.http_redirect_port, stack_mode, &cfg.bind_interface, &bind_addrs, false) {
+                    Ok(cbound) => {
+                        let fw_ok = if cfg.open_wan_firewall && (cbound.wan_exposable_v4 || cbound.wan_exposable_v6) {
+                            match firewall
+                                .upsert_rule(FirewallRule::WanInput {
+                                    owner_module: "reverse_proxy".into(),
+                                    rule_name: companion_fw_name.clone(),
+                                    proto: "tcp".into(),
+                                    port: cfg.http_redirect_port,
+                                    ipv4: cbound.wan_exposable_v4,
+                                    ipv6: cbound.wan_exposable_v6,
+                                })
+                                .await
+                            {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    let _ = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+                                    companion_warning = format!(
+                                        "伴生 HTTP :{} 防火墙放行失败（主 HTTPS :{} 正常运行）: {}",
+                                        cfg.http_redirect_port, cfg.listen_port, err
+                                    );
+                                    crate::logger::log(crate::logger::Level::Warn, "reverse_proxy", &companion_warning);
+                                    false
+                                }
+                            }
+                        } else {
+                            let _ = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+                            true
+                        };
+                        if fw_ok {
+                            rt.http_redirect_active = true;
+                            for cl in cbound.listeners {
+                                companion_listeners.spawn(accept_http_redirect_loop(
+                                    cl,
+                                    cfg.http_redirect_port,
+                                    redirect_target_port,
+                                    rules.clone(),
+                                    global.clone(),
+                                    quota.clone(),
+                                    peer_quota.clone(),
+                                    fail2ban.clone(),
+                                    cancel.clone(),
+                                    timeouts,
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+                        companion_warning = format!(
+                            "伴生 HTTP :{} 绑定失败（可能被路由器系统 nginx 占用，主 HTTPS :{} 保持正常运行）: {}",
+                            cfg.http_redirect_port, cfg.listen_port, e
+                        );
+                        crate::logger::log(crate::logger::Level::Warn, "reverse_proxy", &companion_warning);
+                    }
+                }
+            } else {
+                let _ = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+            }
+        }
+    }
+
+    rt.bound_v4 = bound_v4;
+    rt.bound_v6 = bound_v6;
     rt.status = "running".into();
-    rt.last_error.clear();
+    rt.last_error = companion_warning;
     rt.quota = Some(quota.clone());
     update_rule_status(&status_map, rt.clone());
-    let mut listeners=tokio::task::JoinSet::new();
-    for listener in [bound.v4,bound.v6].into_iter().flatten(){
-        listeners.spawn(accept_loop(
-            listener,
-            cfg.listen_port,
-            acceptor.clone(),
-            rules.clone(),
-            global.clone(),
-            quota.clone(),
-            peer_quota.clone(),
-            fail2ban.clone(),
-            admin_listeners.clone(),
-            stun.clone(),
-            auth.clone(),
-            cancel.clone(),
-            timeouts,
-            h2_idle_override,
-        ));
-    }
-    let result=if *shutdown.borrow(){Ok(())}else{tokio::select!{_=shutdown.changed()=>Ok(()),result=listeners.join_next()=>match result{Some(Ok(result))=>result,_=>Err("反代监听任务异常结束".into())}}};
-    cancel.cancel();while listeners.join_next().await.is_some(){}
-    let cleanup=firewall.remove_rule("reverse_proxy",&cfg.name).await;
-    let final_res = result.and(cleanup);
+
+    let result = if *shutdown.borrow() {
+        Ok(())
+    } else {
+        tokio::select! {
+            _ = shutdown.changed() => Ok(()),
+            result = listeners.join_next() => match result {
+                Some(Ok(result)) => result,
+                _ => Err("反代监听任务异常结束".into()),
+            },
+        }
+    };
+    cancel.cancel();
+    while listeners.join_next().await.is_some() {}
+    while companion_listeners.join_next().await.is_some() {}
+    let cleanup1 = firewall.remove_rule("reverse_proxy", &cfg.name).await;
+    let cleanup2 = firewall.remove_rule("reverse_proxy", &companion_fw_name).await;
+    let final_res = result.and(cleanup1).and(cleanup2);
     rt.bound_v4 = false;
     rt.bound_v6 = false;
+    rt.http_redirect_active = false;
     rt.quota = None;
     match &final_res {
-        Ok(()) => { rt.status = "disabled".into(); }
-        Err(e) => { rt.status = "failed".into(); rt.last_error = e.clone(); }
+        Ok(()) => {
+            rt.status = "disabled".into();
+            rt.last_error.clear();
+        }
+        Err(e) => {
+            rt.status = "failed".into();
+            rt.last_error = e.clone();
+        }
     }
     update_rule_status(&status_map, rt);
     final_res
@@ -486,6 +667,7 @@ pub async fn run_reverse_proxy_with_runtime_options(
 async fn accept_loop(
     listener: TcpListener,
     port: u16,
+    redirect_target_port: u16,
     acceptor: TlsAcceptor,
     rules: Arc<Vec<ReverseProxyRule>>,
     global: ConnectionQuota,
@@ -527,7 +709,7 @@ async fn accept_loop(
                     let (_global,_local,_peer)=(global_permit,local_permit,peer_permit);let _cancel=CancelOnDrop(cancel.clone());
                     let tasks=TaskTracker::new();
                     let work=async {
-                        if !sniff(&mut stream,port,&rules,timeouts.http_header).await?{return Ok(());}
+                        if !sniff(&mut stream,redirect_target_port,&rules,timeouts.http_header).await?{return Ok(());}
                         let tls=tokio::time::timeout(timeouts.tls_handshake,acceptor.accept(stream)).await.map_err(|_|"反代 TLS 握手超时".to_string())?.map_err(|e|format!("反代 TLS 握手失败: {e}"))?;
                         let sni=tls.get_ref().1.server_name().map(str::to_owned);
                         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
@@ -536,7 +718,7 @@ async fn accept_loop(
                         let req_idle_timeout = h2_idle_override.unwrap_or_else(|| idle_timeout.min(Duration::from_secs(60)));
                         let first_req_timeout = timeouts.http_header.min(req_idle_timeout);
                         let executor=TrackedExecutor{tasks:tasks.clone(),cancel:cancel.clone()};
-                        let context=Arc::new(Context{rules,stun,peer,sni,auth,executor:executor.clone(),admin_listeners});
+                        let context=Arc::new(Context{rules,stun,peer,sni,is_https:true,auth,executor:executor.clone(),admin_listeners});
                         let activity = HttpActivity::new();
                         let activity_svc = activity.clone();
                         let service=service_fn(move |request|{
@@ -591,35 +773,237 @@ async fn accept_loop(
     while connections.join_next().await.is_some(){}Ok(())
 }
 
-async fn sniff(stream:&mut TcpStream,port:u16,rules:&[ReverseProxyRule],header_timeout:Duration)->Result<bool,String>{
-    let mut byte=[0];let n=tokio::time::timeout(Duration::from_secs(5),stream.peek(&mut byte)).await.map_err(|_|"协议嗅探超时")? .map_err(|_|"协议嗅探失败")?;
+#[allow(clippy::too_many_arguments)]
+async fn accept_http_redirect_loop(
+    listener: TcpListener,
+    port: u16,
+    redirect_target_port: u16,
+    rules: Arc<Vec<ReverseProxyRule>>,
+    global: ConnectionQuota,
+    quota: ConnectionQuota,
+    peer_quota: PeerQuota,
+    fail2ban: Option<Arc<Fail2Ban>>,
+    cancel: CancellationToken,
+    timeouts: ProxyTimeouts,
+) -> Result<(), String> {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            accepted = listener.accept() => {
+                let (mut stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        crate::logger::log(crate::logger::Level::Warn, "reverse_proxy", &format!("HTTP 跳转端口 {} accept 错误: {}", port, e));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let peer_key = BanKey::from_peer(peer.ip());
+                if fail2ban.as_ref().is_some_and(|f| f.is_key_banned(peer_key)) {
+                    continue;
+                }
+                let Some(peer_permit) = peer_quota.try_acquire(peer_key) else { continue };
+                let Some(global_permit) = global.try_acquire() else { continue };
+                let Some(local_permit) = quota.try_acquire() else { continue };
+                let rules = rules.clone();
+                let cancel = cancel.child_token();
+                connections.spawn(async move {
+                    let (_global, _local, _peer) = (global_permit, local_permit, peer_permit);
+                    let _cancel = CancelOnDrop(cancel.clone());
+                    let work = serve_http_redirect(&mut stream, redirect_target_port, &rules, timeouts.http_header);
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = work => {},
+                    }
+                });
+            }
+        }
+    }
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_http_plain_loop(
+    listener: TcpListener,
+    port: u16,
+    rules: Arc<Vec<ReverseProxyRule>>,
+    global: ConnectionQuota,
+    quota: ConnectionQuota,
+    peer_quota: PeerQuota,
+    fail2ban: Option<Arc<Fail2Ban>>,
+    admin_listeners: Arc<Vec<SocketAddr>>,
+    stun: Arc<ArcSwap<BTreeMap<String, String>>>,
+    auth: Arc<dyn ProxyAuthorization>,
+    cancel: CancellationToken,
+    timeouts: ProxyTimeouts,
+    h2_idle_override: Option<Duration>,
+) -> Result<(), String> {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        crate::logger::log(crate::logger::Level::Warn, "reverse_proxy", &format!("明文反代端口 {} accept 错误: {}", port, e));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let peer_key = BanKey::from_peer(peer.ip());
+                if fail2ban.as_ref().is_some_and(|f| f.is_key_banned(peer_key)) {
+                    continue;
+                }
+                let Some(peer_permit) = peer_quota.try_acquire(peer_key) else { continue };
+                let Some(global_permit) = global.try_acquire() else { continue };
+                let Some(local_permit) = quota.try_acquire() else { continue };
+                let rules = rules.clone();
+                let stun = stun.clone();
+                let auth = auth.clone();
+                let admin_listeners = admin_listeners.clone();
+                let cancel = cancel.child_token();
+                connections.spawn(async move {
+                    let (_global, _local, _peer) = (global_permit, local_permit, peer_permit);
+                    let _cancel = CancelOnDrop(cancel.clone());
+                    let tasks = TaskTracker::new();
+                    let work = async {
+                        let write_timeout = Duration::from_secs(
+                            rules.iter().map(|rule| rule.read_timeout_secs).max().unwrap_or(120).clamp(1, 86400),
+                        );
+                        let idle_timeout = write_timeout.min(Duration::from_secs(300));
+                        let req_idle_timeout = h2_idle_override.unwrap_or_else(|| idle_timeout.min(Duration::from_secs(60)));
+                        let first_req_timeout = timeouts.http_header.min(req_idle_timeout);
+                        let executor = TrackedExecutor { tasks: tasks.clone(), cancel: cancel.clone() };
+                        let context = Arc::new(Context {
+                            rules,
+                            stun,
+                            peer,
+                            sni: None,
+                            is_https: false,
+                            auth,
+                            executor,
+                            admin_listeners,
+                        });
+                        let activity = HttpActivity::new();
+                        let activity_svc = activity.clone();
+                        let service = service_fn(move |request| {
+                            let context = context.clone();
+                            let req_guard = activity_svc.begin_request();
+                            async move { Ok::<_, Infallible>(handle(request, context, req_guard).await) }
+                        });
+                        let io = TimedIo::new(stream, idle_timeout);
+                        let mut h1 = hyper::server::conn::http1::Builder::new();
+                        h1.timer(TokioTimer::new())
+                            .header_read_timeout(timeouts.http_header)
+                            .max_buf_size(32768)
+                            .half_close(true);
+                        let mut conn = std::pin::pin!(h1.serve_connection(TokioIo::new(io), service).with_upgrades());
+                        tokio::select! {
+                            _ = &mut conn => {}
+                            _ = activity.wait_idle_timeout(first_req_timeout, req_idle_timeout) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut conn).await;
+                            }
+                        }
+                        tasks.close();
+                        tasks.wait().await;
+                        Ok::<(), String>(())
+                    };
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        res = work => {
+                            if let Err(err) = res {
+                                crate::logger::log(crate::logger::Level::Debug, "reverse_proxy", &format!("明文反代连接 {} 结束: {}", peer.ip(), err));
+                            }
+                        }
+                    }
+                    cancel.cancel();
+                    tasks.close();
+                    tasks.wait().await;
+                });
+            }
+        }
+    }
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn serve_http_redirect(
+    stream: &mut TcpStream,
+    redirect_target_port: u16,
+    rules: &[ReverseProxyRule],
+    header_timeout: Duration,
+) {
+    let rules = Arc::new(rules.to_vec());
+    let service = service_fn(move |request: Request<Incoming>| {
+        let rules = rules.clone();
+        async move {
+            let response = (|| {
+                let authority = match authority(&request) {
+                    Ok(value) => value,
+                    Err(status) => return empty(status),
+                };
+                let Ok(authority) = authority.parse::<http::uri::Authority>() else {
+                    return empty(StatusCode::BAD_REQUEST);
+                };
+                let host = authority.host().trim_matches(['[', ']']);
+                let req_path = request.uri().path();
+                if !is_canonical_request_path(req_path) {
+                    return empty(StatusCode::BAD_REQUEST);
+                }
+                let allow_portal =
+                    matches!(req_path, GATE_LOGIN_PATH | GATE_LOGOUT_PATH) && has_gated_rule_for_host(&rules, host);
+                if !allow_portal && match_rule(&rules, host, req_path).is_none() {
+                    return empty(StatusCode::NOT_FOUND);
+                }
+                let path = request.uri().path_and_query().map(|path| path.as_str()).unwrap_or("/");
+                let location = format_https_redirect_location(host, path, redirect_target_port);
+                Response::builder()
+                    .status(StatusCode::PERMANENT_REDIRECT)
+                    .header(header::LOCATION, location)
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| empty(StatusCode::BAD_REQUEST))
+            })();
+            Ok::<_, Infallible>(response)
+        }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .keep_alive(false)
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout.min(Duration::from_secs(10)))
+        .max_buf_size(8192);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        builder.serve_connection(TokioIo::new(stream), service),
+    )
+    .await;
+}
+
+async fn sniff(
+    stream: &mut TcpStream,
+    redirect_target_port: u16,
+    rules: &[ReverseProxyRule],
+    header_timeout: Duration,
+) -> Result<bool, String> {
+    let mut byte = [0];
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut byte))
+        .await
+        .map_err(|_| "协议嗅探超时")?
+        .map_err(|_| "协议嗅探失败")?;
     if n == 0 {
         return Err("空连接".into());
     }
     if byte[0] == 0x16 {
         return Ok(true);
     }
-    let rules=Arc::new(rules.to_vec());
-    let service=service_fn(move|request:Request<Incoming>|{
-        let rules=rules.clone();async move {
-            let response=(||{
-                let authority=match authority(&request){Ok(value)=>value,Err(status)=>return empty(status)};
-                let Ok(authority)=authority.parse::<http::uri::Authority>()else{return empty(StatusCode::BAD_REQUEST)};
-                let host=authority.host();
-                let req_path = request.uri().path();
-                if !is_canonical_request_path(req_path) {
-                    return empty(StatusCode::BAD_REQUEST);
-                }
-                let allow_portal = matches!(req_path, GATE_LOGIN_PATH | GATE_LOGOUT_PATH) && has_gated_rule_for_host(&rules, host);
-                if !allow_portal && match_rule(&rules,host,req_path).is_none(){return empty(StatusCode::NOT_FOUND);}
-                let path=request.uri().path_and_query().map(|path|path.as_str()).unwrap_or("/");
-                let location=if port==443{format!("https://{host}{path}")}else{format!("https://{host}:{port}{path}")};
-                Response::builder().status(StatusCode::PERMANENT_REDIRECT).header(header::LOCATION,location).body(Body::empty()).unwrap_or_else(|_|empty(StatusCode::BAD_REQUEST))
-            })();Ok::<_,Infallible>(response)
-        }
-    });
-    let mut builder=hyper::server::conn::http1::Builder::new();builder.keep_alive(false).timer(TokioTimer::new()).header_read_timeout(header_timeout.min(Duration::from_secs(10))).max_buf_size(8192);
-    let _=tokio::time::timeout(Duration::from_secs(5),builder.serve_connection(TokioIo::new(stream),service)).await;Ok(false)
+    serve_http_redirect(stream, redirect_target_port, rules, header_timeout).await;
+    Ok(false)
 }
 
 fn empty(status:StatusCode)->Response<Body>{Response::builder().status(status).body(Body::empty()).unwrap()}
@@ -913,7 +1297,8 @@ async fn handle_inner(mut request: Request<Incoming>, context: Arc<Context>, req
     if !is_canonical_request_path(request.uri().path()) {
         return empty(StatusCode::BAD_REQUEST);
     }
-    if context.auth.gate_portal_enabled()
+    if context.is_https
+        && context.auth.gate_portal_enabled()
         && matches!(request.uri().path(), GATE_LOGIN_PATH | GATE_LOGOUT_PATH)
         && has_gated_rule_for_host(&context.rules, host)
     {
@@ -922,6 +1307,9 @@ async fn handle_inner(mut request: Request<Incoming>, context: Arc<Context>, req
     let Some(rule) = match_rule(&context.rules, host, request.uri().path()) else {
         return empty(StatusCode::NOT_FOUND);
     };
+    if !context.is_https && rule.auth_gate {
+        return empty(StatusCode::FORBIDDEN);
+    }
     if !check_rule_cidr_access(rule, context.peer.ip()) {
         return empty(StatusCode::FORBIDDEN);
     }
@@ -1061,10 +1449,11 @@ async fn handle_inner(mut request: Request<Incoming>, context: Arc<Context>, req
     let upstream_host=if rule.upstream_host_header.is_empty(){uri.authority().map(|a|a.as_str()).unwrap_or("")}else{&rule.upstream_host_header};
     if let Ok(value)=HeaderValue::from_str(upstream_host){parts.headers.insert(header::HOST,value);}else{return empty(StatusCode::INTERNAL_SERVER_ERROR);}
     let peer_ip = context.peer.ip().to_string();
+    let forwarded_proto = if context.is_https { "https" } else { "http" };
     if rule.sanitize_forwarded_headers {
         let forged:Vec<_>=parts.headers.keys().filter(|key|key.as_str()=="forwarded"||key.as_str().starts_with("x-forwarded-")||key.as_str()=="x-real-ip").cloned().collect();
         for key in forged{parts.headers.remove(key);}
-        for (key,value) in [("x-real-ip",peer_ip.as_str()),("x-forwarded-for",peer_ip.as_str()),("x-forwarded-proto","https"),("x-forwarded-host",authority.as_str())]{
+        for (key,value) in [("x-real-ip",peer_ip.as_str()),("x-forwarded-for",peer_ip.as_str()),("x-forwarded-proto",forwarded_proto),("x-forwarded-host",authority.as_str())]{
             let Ok(value)=HeaderValue::from_str(value)else{return empty(StatusCode::INTERNAL_SERVER_ERROR)};parts.headers.insert(http::HeaderName::from_static(key),value);
         }
     } else {
@@ -1075,7 +1464,7 @@ async fn handle_inner(mut request: Request<Incoming>, context: Arc<Context>, req
             if let Ok(v) = HeaderValue::from_str(&peer_ip) { parts.headers.insert(http::HeaderName::from_static("x-real-ip"), v); }
         }
         if !parts.headers.contains_key("x-forwarded-proto") {
-            parts.headers.insert(http::HeaderName::from_static("x-forwarded-proto"), HeaderValue::from_static("https"));
+            parts.headers.insert(http::HeaderName::from_static("x-forwarded-proto"), HeaderValue::from_static(forwarded_proto));
         }
         if !parts.headers.contains_key("x-forwarded-host") {
             if let Ok(v) = HeaderValue::from_str(&authority) { parts.headers.insert(http::HeaderName::from_static("x-forwarded-host"), v); }

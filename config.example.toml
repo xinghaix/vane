@@ -91,6 +91,7 @@ auto_manage = true                     # 启动首轮先预清扫残留链，仅
 backend = "auto"                       # 自动探测 fw4 (nftables) | fw3-legacy (iptables-legacy) | fw3-nft
 wan_interfaces = ["pppoe-wan"]
 lan_interfaces = ["br-lan"]
+allow_wan_web_ports = false            # 默认关闭；开启后仅允许反向代理非明文监听器开放 WAN 80/443（可在 Web 设置页二次验证开启）
 
 [dns_providers.cf_home]
 provider = "cloudflare"
@@ -135,7 +136,12 @@ renew_before_days = 30
 [[reverse_proxy]]
 name = "main_https_gateway"
 stack = "dual"                         # dual | ipv4_only | ipv6_only
+listen_mode = "tls_auto"               # tls_auto（默认）| http_redirect（纯 308 跳转）| http_plain（纯明文仅内网）
 listen_port = 8443
+http_redirect_port = 0                 # 可选伴生 HTTP 跳转端口（如主端口 443 时设为 80，共享同一套规则自动 308 跳 HTTPS）
+redirect_https_port = 0                # 0 = 自动（tls_auto 非 80 用 listen_port，http_redirect 或 80 默认 443）
+bind_interface = ""                    # 可选：限定网卡（如 br-lan / tailscale0）
+bind_addresses = []                    # 可选：显式绑定 IP（如 ["192.168.31.1", "100.83.68.168", "::"] 与小米 nginx 共存）
 strict_sni = true                      # 未知 SNI 或公网 IP 直连直接中止握手
 open_wan_firewall = true
 max_concurrent_conns = 256

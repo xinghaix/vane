@@ -159,6 +159,7 @@
         wan_interfaces: csvOverrides ? splitCsv(csvOverrides.wanIfacesCsv) : (fw.wan_interfaces || []),
         lan_interfaces: csvOverrides ? splitCsv(csvOverrides.lanIfacesCsv) : (fw.lan_interfaces || []),
         auto_manage: Boolean(fw.auto_manage),
+        allow_wan_web_ports: Boolean(fw.allow_wan_web_ports),
       },
       security: {
         max_login_failures: Number(sec.max_login_failures ?? 5),
@@ -1920,6 +1921,27 @@
                   aria-checked={Boolean(generalDraft.firewall.auto_manage)}
                   aria-label={t.cfg.lblFwAuto}
                   onclick={() => (generalDraft.firewall.auto_manage = !generalDraft.firewall.auto_manage)}
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+            </div>
+            <div class="settings-row switch-row">
+              <div class="settings-row-info">
+                <span class="settings-row-label sv-label-with-badge">
+                  <span>{t.cfg.lblFwAllowWebPorts}</span>
+                  <span class="badge badge-warn" style="font-size:10px;padding:1px 6px;">80 / 443</span>
+                </span>
+                <div class="settings-row-desc">{t.cfg.descFwAllowWebPorts}</div>
+              </div>
+              <div class="settings-row-control">
+                <button
+                  type="button"
+                  class="switch"
+                  role="switch"
+                  aria-checked={Boolean(generalDraft.firewall.allow_wan_web_ports)}
+                  aria-label={t.cfg.lblFwAllowWebPorts}
+                  onclick={() => (generalDraft.firewall.allow_wan_web_ports = !generalDraft.firewall.allow_wan_web_ports)}
                 >
                   <span class="switch-thumb"></span>
                 </button>

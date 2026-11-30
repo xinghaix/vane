@@ -1259,3 +1259,226 @@ async fn h02_h03_semicolon_case_gate_connection_close_fail2ban_and_h2_idle_timeo
     backend_task.abort();
     let _ = backend_task.await;
 }
+
+#[tokio::test]
+async fn companion_http_redirect_fault_isolation_and_http_plain_modes() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // 后端服务回显 x-forwarded-proto
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let app = axum::Router::new().fallback(axum::routing::any(
+        |req: axum::extract::Request| async move {
+            let proto = req
+                .headers()
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("missing")
+                .to_string();
+            format!("proto={proto}")
+        },
+    ));
+    let backend_task = tokio::spawn(async move { axum::serve(backend, app).await.unwrap() });
+
+    // 预分配两个空闲端口：主 TLS 端口 + 伴生 HTTP 跳转端口
+    let r_tls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = r_tls.local_addr().unwrap().port();
+    drop(r_tls);
+    let r_http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = r_http.local_addr().unwrap().port();
+    drop(r_http);
+
+    let (_, _, key) =
+        crate::net::tls_resolver::generate_self_signed_cert(&["web.example.com".into()]).unwrap();
+    let mut table = CertTable::default();
+    table.exact.insert("web.example.com".into(), key);
+    let table_arc = Arc::new(ArcSwap::from_pointee(table));
+
+    let firewall = FirewallManager::detect_and_init(crate::config::FirewallConfig {
+        auto_manage: false,
+        ..Default::default()
+    })
+    .await;
+
+    // 1) tls_auto + 伴生 http_redirect_port + 显式 bind_addresses=["127.0.0.1"] + 自定义 redirect_https_port=443
+    let status_map = crate::net::new_rule_status_map();
+    let cfg = ReverseProxyConfig {
+        name: "main_web".into(),
+        listen_mode: "tls_auto".into(),
+        listen_port: tls_port,
+        http_redirect_port: http_port,
+        redirect_https_port: 443,
+        bind_addresses: vec!["127.0.0.1".into()],
+        stack: "ipv4_only".into(),
+        open_wan_firewall: false,
+        rules: vec![ReverseProxyRule {
+            host: "web.example.com".into(),
+            upstream: format!("http://{backend_addr}"),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (stop, rx) = watch::channel(false);
+    let server = tokio::spawn(run_reverse_proxy_with_runtime_options(
+        cfg.clone(),
+        table_arc.clone(),
+        ConnectionQuota::new(32),
+        firewall.clone(),
+        Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+        rx,
+        Arc::new(NoAuthorization),
+        ReverseProxyRuntimeOptions::default().with_status_map(Some(status_map.clone())),
+    ));
+
+    // 等待伴生 HTTP 端口就绪并验证 308 跳转到 https://web.example.com/hello?a=1（省略 :443，绝不跳 :80）
+    let mut sock = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, http_port)).await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sock.write_all(b"GET /hello?a=1 HTTP/1.1\r\nHost: web.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&buf);
+    assert!(resp_str.contains("308 Permanent Redirect"), "{resp_str}");
+    assert!(
+        resp_str.to_ascii_lowercase().contains("location: https://web.example.com/hello?a=1\r\n"),
+        "{resp_str}"
+    );
+
+    // 未知 Host 返回 404（禁止开放重定向）
+    let mut sock_bad = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, http_port))
+        .await
+        .unwrap();
+    sock_bad
+        .write_all(b"GET / HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf_bad = Vec::new();
+    sock_bad.read_to_end(&mut buf_bad).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf_bad).contains("404 Not Found"));
+
+    let snap = crate::net::snapshot_rule_statuses(&status_map);
+    assert_eq!(snap[0].status, "running");
+    assert!(snap[0].http_redirect_active);
+
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+
+    // 2) 故障隔离：伴生端口被其他进程（如小米 nginx）占住时，主 TLS 监听器仍必须正常运行
+    let occupant = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, http_port))
+        .await
+        .unwrap();
+    let status_map2 = crate::net::new_rule_status_map();
+    let (stop2, rx2) = watch::channel(false);
+    let server2 = tokio::spawn(run_reverse_proxy_with_runtime_options(
+        cfg,
+        table_arc,
+        ConnectionQuota::new(32),
+        firewall.clone(),
+        Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+        rx2,
+        Arc::new(NoAuthorization),
+        ReverseProxyRuntimeOptions::default().with_status_map(Some(status_map2.clone())),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, tls_port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let snap2 = crate::net::snapshot_rule_statuses(&status_map2);
+    assert_eq!(snap2[0].status, "running", "main HTTPS listener must keep running");
+    assert!(!snap2[0].http_redirect_active);
+    assert!(snap2[0].last_error.contains("伴生 HTTP"), "{}", snap2[0].last_error);
+    stop2.send(true).unwrap();
+    server2.await.unwrap().unwrap();
+    drop(occupant);
+
+    // 3) http_plain 模式：正确透传明文 HTTP（x-forwarded-proto: http）且运行态兜底拒绝 auth_gate=true
+    let r_plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_port = r_plain.local_addr().unwrap().port();
+    drop(r_plain);
+    let plain_cfg = ReverseProxyConfig {
+        name: "lan_plain".into(),
+        listen_mode: "http_plain".into(),
+        listen_port: plain_port,
+        bind_addresses: vec!["127.0.0.1".into()],
+        stack: "ipv4_only".into(),
+        open_wan_firewall: false,
+        rules: vec![
+            ReverseProxyRule {
+                host: "lan.example.com".into(),
+                path_prefix: "/open".into(),
+                upstream: format!("http://{backend_addr}"),
+                ..Default::default()
+            },
+            ReverseProxyRule {
+                host: "lan.example.com".into(),
+                path_prefix: "/gated".into(),
+                upstream: format!("http://{backend_addr}"),
+                auth_gate: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (stop3, rx3) = watch::channel(false);
+    let server3 = tokio::spawn(run_reverse_proxy_listener(
+        plain_cfg,
+        Arc::new(ArcSwap::from_pointee(CertTable::default())),
+        ConnectionQuota::new(32),
+        firewall,
+        Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+        rx3,
+    ));
+    let mut psock = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, plain_port)).await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    psock
+        .write_all(b"GET /open HTTP/1.1\r\nHost: lan.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut pbuf = Vec::new();
+    psock.read_to_end(&mut pbuf).await.unwrap();
+    let pstr = String::from_utf8_lossy(&pbuf);
+    assert!(pstr.contains("200 OK") && pstr.contains("proto=http"), "{pstr}");
+
+    // auth_gate 规则在 http_plain 下必须运行时 403 拦截
+    let mut gsock = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, plain_port))
+        .await
+        .unwrap();
+    gsock
+        .write_all(b"GET /gated HTTP/1.1\r\nHost: lan.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut gbuf = Vec::new();
+    gsock.read_to_end(&mut gbuf).await.unwrap();
+    assert!(String::from_utf8_lossy(&gbuf).contains("403 Forbidden"));
+
+    stop3.send(true).unwrap();
+    server3.await.unwrap().unwrap();
+    backend_task.abort();
+    let _ = backend_task.await;
+}

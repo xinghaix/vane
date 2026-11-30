@@ -1,4 +1,5 @@
 //! Vane：面向资源受限路由器的高安全双栈全能网关入口。
+pub mod compat;
 pub mod config;
 pub mod daemon;
 pub mod docker;
@@ -69,6 +70,11 @@ fn print_usage() {
            vane check [--config <path>] [--verify-secrets]                         校验配置文件语法与安全约束\n  \
            vane auth-reset [--clear-mfa] [--config <path>]                         重置管理员密码为初始密码 admin321\n  \
            vane firewall lockdown [--off] [--config <path>]                        一键启用或解除 WAN 紧急防火墙闭锁\n  \
+           vane compat miwifi inspect [--nginx-conf <path>] [--json]               诊断小米路由系统 nginx 80/443 占用与兼容方案\n  \
+           vane compat miwifi apply [--mode loopback-keep|shift-port|nginx-redirect]\n  \
+                                    [--backup-port 8081] [--release-443] [--domains <d1,d2>] [--dry-run]\n  \
+                                                                                   事务化安全迁移小米 nginx（含 nginx -t 预检、探活与自动回滚）\n  \
+           vane compat miwifi restore [--nginx-conf <path>]                        一键无损还原小米 nginx 原始配置\n  \
            vane service install [--config <path>]                                  安装 OpenWrt procd 自启服务与防火墙自愈钩子\n  \
            vane update [--pubkey <key_or_pem>] [--config <path>] [--repo <o/r>] [--force]\n  \
                                                                                    纯 Rust 严格 HTTPS + Ed25519 验签在线升级\n  \
@@ -709,6 +715,9 @@ fn main() {
                 }
             }
         }
+        "compat" => {
+            handle_compat_cli(&args, &config_path);
+        }
         "service" => {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
             if sub != "install" {
@@ -747,6 +756,241 @@ fn main() {
 
 fn find_arg(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn handle_compat_cli(args: &[String], config_path: &Path) {
+    let target = args.get(2).map(|s| s.as_str()).unwrap_or("");
+    if target != "miwifi" {
+        eprintln!(
+            "未知 compat 目标: {}（支持: vane compat miwifi <inspect|apply|restore>）",
+            target
+        );
+        std::process::exit(1);
+    }
+    let action = args.get(3).map(|s| s.as_str()).unwrap_or("inspect");
+    let nginx_conf = find_arg(args, "--nginx-conf").map(PathBuf::from);
+    let nginx_bin = find_arg(args, "--nginx-bin").map(PathBuf::from);
+    let backup_dir = find_arg(args, "--backup-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| compat::miwifi::default_backup_dir(config_path));
+    let want_json = args.iter().any(|a| a == "--json");
+
+    match action {
+        "inspect" | "status" => {
+            let report = compat::miwifi::inspect_miwifi(
+                nginx_conf.as_deref(),
+                nginx_bin.as_deref(),
+                &backup_dir,
+            );
+            if want_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+                return;
+            }
+            println!("=== 小米路由器 (MiWiFi / XiaoQiang) 兼容诊断 ===");
+            println!(
+                "环境识别: {} {}",
+                if report.is_miwifi { "小米路由器" } else { "通用 Linux/OpenWrt" },
+                report.xiaoqiang_version
+            );
+            println!("Nginx 路径: {}  配置: {}", report.nginx_bin, report.nginx_conf);
+            if !report.init_script.is_empty() {
+                println!("启动脚本: {}", report.init_script);
+            }
+            println!(
+                "已扫描配置 ({} 个): {}",
+                report.discovered_conf_files.len(),
+                report.discovered_conf_files.join(", ")
+            );
+            println!(
+                "兼容状态: {}  原始备份: {}",
+                if report.compat_applied {
+                    format!("已应用 ({})", report.compat_mode)
+                } else {
+                    "未应用".into()
+                },
+                if report.backup_exists { "已存在" } else { "无" }
+            );
+            println!(
+                "messagingagent (米家 App): {}",
+                if report.messagingagent_detected {
+                    "运行中（依赖 127.0.0.1:80）"
+                } else {
+                    "未检测到"
+                }
+            );
+            if !report.nginx_listen_80.is_empty() {
+                println!("\n[Nginx 80 端口监听行]");
+                for h in &report.nginx_listen_80 {
+                    println!("  {}:{}  {}", h.file, h.line_no, h.raw_line);
+                }
+            }
+            if !report.nginx_listen_443.is_empty() {
+                println!("\n[Nginx 443 端口监听行]");
+                for h in &report.nginx_listen_443 {
+                    println!("  {}:{}  {}", h.file, h.line_no, h.raw_line);
+                }
+            }
+            if !report.port_80_owners.is_empty() {
+                println!("\n[实时 80 端口占用]");
+                for o in &report.port_80_owners {
+                    println!(
+                        "  {}:80  pid={:?}  {} ({})",
+                        o.bind_ip, o.pid, o.process_name, o.cmdline
+                    );
+                }
+            }
+            if !report.port_443_owners.is_empty() {
+                println!("\n[实时 443 端口占用]");
+                for o in &report.port_443_owners {
+                    println!(
+                        "  {}:443  pid={:?}  {} ({})",
+                        o.bind_ip, o.pid, o.process_name, o.cmdline
+                    );
+                }
+            }
+            if !report.suggested_bind_addresses.is_empty() {
+                println!(
+                    "\n建议 Vane bind_addresses (loopback-keep 共存): {:?}",
+                    report.suggested_bind_addresses
+                );
+            }
+            if !report.warnings.is_empty() {
+                println!("\n[安全提示]");
+                for w in &report.warnings {
+                    println!("  ! {}", w);
+                }
+            }
+            if !report.recommended_commands.is_empty() {
+                println!("\n[推荐操作命令]");
+                for cmd in &report.recommended_commands {
+                    println!("  {}", cmd);
+                }
+            }
+        }
+        "apply" => {
+            let mode_str = find_arg(args, "--mode").unwrap_or_else(|| "loopback-keep".into());
+            let mode = match compat::miwifi::MiwifiCompatMode::parse(&mode_str) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            };
+            let backup_port: u16 = find_arg(args, "--backup-port")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8081);
+            let release_443 = args.iter().any(|a| a == "--release-443");
+            let backup_https_port: u16 = find_arg(args, "--backup-https-port")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8444);
+            let target_https_port: u16 = find_arg(args, "--target-https-port")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(443);
+            let redirect_domains: Vec<String> = find_arg(args, "--domains")
+                .map(|s| {
+                    s.split(',')
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            let opts = compat::miwifi::ApplyOptions {
+                mode,
+                backup_port,
+                release_443,
+                backup_https_port,
+                redirect_domains,
+                target_https_port,
+                nginx_conf,
+                nginx_bin,
+                backup_dir,
+                dry_run,
+            };
+            let ops = compat::miwifi::SystemMiwifiOps;
+            match compat::miwifi::apply_miwifi_compat(&opts, &ops) {
+                Ok(res) => {
+                    if want_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                        );
+                        return;
+                    }
+                    println!(
+                        "小米 nginx 兼容迁移{} (mode={}, backup_port={}, preflight_ok={}, reloaded={}, probe_ok={})",
+                        if res.dry_run { "预检通过 (dry-run，未改盘)" } else { "成功" },
+                        res.mode,
+                        res.backup_port,
+                        res.preflight_ok,
+                        res.reloaded,
+                        res.probe_ok
+                    );
+                    for f in &res.changed_files {
+                        println!("\n--- 文件: {} {} ---", f.file, if f.created { "(新建)" } else { "(更新)" });
+                        println!("{}", f.after);
+                    }
+                    for w in &res.warnings {
+                        eprintln!("警告: {}", w);
+                    }
+                    for step in &res.next_steps {
+                        println!("下一步: {}", step);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("小米 nginx 兼容迁移失败: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "restore" => {
+            let ops = compat::miwifi::SystemMiwifiOps;
+            match compat::miwifi::restore_miwifi_compat(
+                nginx_conf.as_deref(),
+                nginx_bin.as_deref(),
+                &backup_dir,
+                &ops,
+            ) {
+                Ok(res) => {
+                    if want_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                        );
+                        return;
+                    }
+                    println!(
+                        "小米 nginx 原始配置已无损还原并平滑重载 (恢复 {} 个文件，移除 {} 个跳转文件)",
+                        res.restored_files.len(),
+                        res.removed_files.len()
+                    );
+                    for f in &res.restored_files {
+                        println!("  已恢复: {}", f);
+                    }
+                    for f in &res.removed_files {
+                        println!("  已移除: {}", f);
+                    }
+                    for w in &res.warnings {
+                        eprintln!("提示: {}", w);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("还原小米 nginx 配置失败: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "未知 compat miwifi 子命令: {}（支持: inspect | apply | restore）",
+                other
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 fn posix_single_quote(s: &str) -> String {
@@ -1367,10 +1611,16 @@ async fn reconcile_stale_firewall_and_runtime(state: &AppState, cfg: &Config) {
             "reverse_proxy" => {
                 !lockdown
                     && cfg.modules.reverse_proxy
-                    && cfg
-                        .reverse_proxy
-                        .iter()
-                        .any(|r| r.enabled && r.open_wan_firewall && r.name == rule.name())
+                    && cfg.reverse_proxy.iter().any(|r| {
+                        r.enabled
+                            && r.open_wan_firewall
+                            && r.listen_mode != "http_plain"
+                            && (r.name == rule.name()
+                                || (r.listen_mode == "tls_auto"
+                                    && r.http_redirect_port != 0
+                                    && crate::net::reverse_proxy::companion_redirect_fw_rule_name(&r.name)
+                                        == rule.name()))
+                    })
             }
             "port_forward" => {
                 !lockdown
@@ -1590,6 +1840,7 @@ async fn orchestrate_modules_with_lockdown_poll(
             cfg.security.http_header_timeout_secs,
             &cfg.firewall.wan_interfaces,
             cfg.firewall.auto_manage,
+            cfg.firewall.allow_wan_web_ports,
         ))
         .unwrap_or_default();
         let pf_stun_reuse: Vec<bool> = cfg

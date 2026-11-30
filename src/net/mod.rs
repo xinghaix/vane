@@ -25,6 +25,10 @@ pub struct RuleRuntimeStatus {
     pub active_conns: usize,
     pub status: String,
     pub last_error: String,
+    #[serde(default)]
+    pub http_redirect_port: u16,
+    #[serde(default)]
+    pub http_redirect_active: bool,
     #[serde(skip)]
     pub quota: Option<listener::ConnectionQuota>,
 }

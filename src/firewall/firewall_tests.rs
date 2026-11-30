@@ -560,3 +560,109 @@ fn metadata_nat64_and_strict_target_validation_cover_host_ips_and_lan_bounds() {
     )
     .is_ok());
 }
+
+#[tokio::test]
+async fn allow_wan_web_ports_only_exempts_reverse_proxy_80_443_and_keeps_other_protections() {
+    let exec = Arc::new(RecordingExecutor::default());
+
+    // 默认 allow_wan_web_ports = false：反代开放 WAN 80/443 必须被拦截
+    let mgr_default = FirewallManager::with_executor(FirewallBackend::Nftables, FirewallConfig::default(), exec.clone());
+    assert!(mgr_default
+        .upsert_rule(FirewallRule::WanInput {
+            owner_module: "reverse_proxy".into(),
+            rule_name: "web_443".into(),
+            proto: "tcp".into(),
+            port: 443,
+            ipv4: true,
+            ipv6: true,
+        })
+        .await
+        .is_err());
+    assert!(mgr_default
+        .upsert_rule(FirewallRule::WanInput {
+            owner_module: "reverse_proxy".into(),
+            rule_name: "web_80".into(),
+            proto: "tcp".into(),
+            port: 80,
+            ipv4: true,
+            ipv6: true,
+        })
+        .await
+        .is_err());
+
+    // 开启 allow_wan_web_ports = true：仅放行 reverse_proxy 的 80 / 443
+    let cfg_web = FirewallConfig {
+        allow_wan_web_ports: true,
+        ..Default::default()
+    };
+    let mgr_web = FirewallManager::with_executor(FirewallBackend::Nftables, cfg_web, exec.clone());
+    mgr_web
+        .upsert_rule(FirewallRule::WanInput {
+            owner_module: "reverse_proxy".into(),
+            rule_name: "web_443".into(),
+            proto: "tcp".into(),
+            port: 443,
+            ipv4: true,
+            ipv6: true,
+        })
+        .await
+        .unwrap();
+    mgr_web
+        .upsert_rule(FirewallRule::WanInput {
+            owner_module: "reverse_proxy".into(),
+            rule_name: "web_443__http_redirect".into(),
+            proto: "tcp".into(),
+            port: 80,
+            ipv4: true,
+            ipv6: true,
+        })
+        .await
+        .unwrap();
+
+    // port_forward 与 KernelDnat 对 80/443 仍必须严禁放行
+    assert!(mgr_web
+        .upsert_rule(FirewallRule::WanInput {
+            owner_module: "port_forward".into(),
+            rule_name: "pf_443".into(),
+            proto: "tcp".into(),
+            port: 443,
+            ipv4: true,
+            ipv6: false,
+        })
+        .await
+        .is_err());
+    assert!(mgr_web
+        .upsert_rule(FirewallRule::KernelDnat {
+            owner_module: "port_forward".into(),
+            rule_name: "dnat_80".into(),
+            proto: "tcp".into(),
+            listen_port: 80,
+            target: "192.168.1.50:80".parse().unwrap(),
+        })
+        .await
+        .is_err());
+
+    // reverse_proxy 对 22 / 23456 等非 80/443 受保护端口仍必须严禁放行
+    assert!(mgr_web
+        .upsert_rule(FirewallRule::WanInput {
+            owner_module: "reverse_proxy".into(),
+            rule_name: "rp_ssh".into(),
+            proto: "tcp".into(),
+            port: 22,
+            ipv4: true,
+            ipv6: false,
+        })
+        .await
+        .is_err());
+    assert!(mgr_web
+        .upsert_rule(FirewallRule::WanInput {
+            owner_module: "reverse_proxy".into(),
+            rule_name: "rp_admin".into(),
+            proto: "tcp".into(),
+            port: 23456,
+            ipv4: true,
+            ipv6: false,
+        })
+        .await
+        .is_err());
+}

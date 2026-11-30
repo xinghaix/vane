@@ -19,6 +19,7 @@
   const PROTECTED_WAN_PORTS = new Set([
     21, 22, 23, 53, 67, 68, 80, 139, 443, 445, 1883, 2375, 2376, 3306, 4000, 5432, 6379,
   ]);
+  const WEB_GATEWAY_PORTS = new Set([80, 443]);
 
   let {
     mode = 'reverse_proxy',
@@ -49,6 +50,9 @@
   let rpEditIndex = $state(-1);
   let rpOrigName = $state('');
   let rpDraft = $state(null);
+  let rpBindAddrsCsv = $state('');
+  let compatInfo = $state(null);
+  let compatLoaded = $state(false);
 
   let ruleDrawerOpen = $state(false);
   let ruleListenerIndex = $state(-1);
@@ -140,12 +144,24 @@
     customLeaseName = '';
   });
 
-  // 进入反向代理页面时加载独立门禁账号实时状态（活跃会话数等）
+  // 进入反向代理页面时加载独立门禁账号实时状态（活跃会话数等）与只读路由器 80/443 兼容诊断
   $effect(() => {
     if (mode === 'reverse_proxy' && settingsJson) {
       loadGateUsers(true);
+      if (!compatLoaded) loadCompatInfo();
     }
   });
+
+  async function loadCompatInfo() {
+    if (!apiFetch) return;
+    try {
+      const data = await apiFetch('/api/system/compat');
+      compatInfo = data?.miwifi || null;
+      compatLoaded = true;
+    } catch {
+      compatLoaded = true;
+    }
+  }
 
   // 定时刷新当前时间戳用于端口转发租约倒计时
   $effect(() => {
@@ -162,9 +178,34 @@
     return (dashboard?.port_forward_status || []).find((s) => s.name === name);
   }
 
+  let allowWanWebPorts = $derived(Boolean(settingsJson?.firewall?.allow_wan_web_ports));
+
   function isProtectedPort(port) {
     const p = Number(port);
     return PROTECTED_WAN_PORTS.has(p) || adminPorts.includes(p);
+  }
+
+  function isReverseProxyBlockedWanPort(port) {
+    const p = Number(port);
+    if (!p || p <= 0) return false;
+    if (adminPorts.includes(p)) return true;
+    if (WEB_GATEWAY_PORTS.has(p)) return !allowWanWebPorts;
+    return PROTECTED_WAN_PORTS.has(p);
+  }
+
+  function isReverseProxyNeedsWebPortToggle(port) {
+    const p = Number(port);
+    return WEB_GATEWAY_PORTS.has(p) && !adminPorts.includes(p) && !allowWanWebPorts;
+  }
+
+  function formatRulePublicUrl(listener, rule) {
+    const modeName = listener.listen_mode || 'tls_auto';
+    const isHttp = modeName === 'http_plain' || modeName === 'http_redirect';
+    const scheme = isHttp ? 'http' : 'https';
+    const port = Number(listener.listen_port);
+    const defaultPort = isHttp ? 80 : 443;
+    const portSuffix = port === defaultPort ? '' : `:${port}`;
+    return `${scheme}://${rule.host}${portSuffix}${rule.path_prefix}`;
   }
 
   function formatCount(tpl, fallbackEn, fallbackZh, n) {
@@ -207,7 +248,12 @@
       name: `https_${(settingsJson?.reverse_proxy?.length || 0) + 1}`,
       enabled: true,
       stack: 'dual',
+      listen_mode: 'tls_auto',
       listen_port: 8443,
+      http_redirect_port: 0,
+      redirect_https_port: 0,
+      bind_interface: '',
+      bind_addresses: [],
       strict_sni: true,
       open_wan_firewall: true,
       max_concurrent_conns: 256,
@@ -274,7 +320,14 @@
   function openListenerDrawer(idx = -1) {
     rpEditIndex = idx;
     rpOrigName = idx >= 0 ? settingsJson.reverse_proxy[idx].name : '';
-    rpDraft = idx >= 0 ? deepClone(settingsJson.reverse_proxy[idx]) : defaultListener();
+    const base = idx >= 0 ? deepClone(settingsJson.reverse_proxy[idx]) : defaultListener();
+    base.listen_mode = base.listen_mode || 'tls_auto';
+    base.http_redirect_port = Number(base.http_redirect_port || 0);
+    base.redirect_https_port = Number(base.redirect_https_port || 0);
+    base.bind_interface = String(base.bind_interface || '');
+    base.bind_addresses = Array.isArray(base.bind_addresses) ? base.bind_addresses : [];
+    rpDraft = base;
+    rpBindAddrsCsv = joinCsv(base.bind_addresses);
     rpDrawerOpen = true;
   }
 
@@ -284,7 +337,16 @@
     saving = true;
     try {
       rpDraft.name = String(rpDraft.name || '').trim();
+      rpDraft.listen_mode = String(rpDraft.listen_mode || 'tls_auto');
       rpDraft.listen_port = Number(rpDraft.listen_port);
+      rpDraft.http_redirect_port =
+        rpDraft.listen_mode === 'tls_auto' ? Number(rpDraft.http_redirect_port || 0) : 0;
+      rpDraft.redirect_https_port = Number(rpDraft.redirect_https_port || 0);
+      rpDraft.bind_interface = String(rpDraft.bind_interface || '').trim();
+      rpDraft.bind_addresses = splitCsv(rpBindAddrsCsv);
+      if (rpDraft.listen_mode === 'http_plain') {
+        rpDraft.open_wan_firewall = false;
+      }
       rpDraft.max_concurrent_conns = Number(rpDraft.max_concurrent_conns);
       const next = deepClone(settingsJson);
       const renames = [];
@@ -969,18 +1031,33 @@
                   <span class="port-pill-lead accent">:{listener.listen_port}</span>
                   <span>{listener.stack}</span>
                 </span>
+                {#if (listener.listen_mode || 'tls_auto') === 'http_redirect'}
+                  <span class="badge badge-info">HTTP 308</span>
+                {:else if (listener.listen_mode || 'tls_auto') === 'http_plain'}
+                  <span class="badge badge-warn">HTTP Plain</span>
+                {:else if Number(listener.http_redirect_port || 0) > 0}
+                  <span class="badge {rt?.http_redirect_active ? 'badge-ok' : 'badge-warn'} mono">
+                    +:{listener.http_redirect_port} → HTTPS
+                  </span>
+                {/if}
                 <span class="badge {sm.cls}">{sm.text}{#if rt && rt.active_conns > 0} · {rt.active_conns}c{/if}</span>
                 {#if listener.open_wan_firewall}
                   <span class="badge badge-warn">WAN Open</span>
                 {/if}
-                {#if !listener.strict_sni}
+                {#if (listener.listen_mode || 'tls_auto') === 'tls_auto' && !listener.strict_sni}
                   <span class="badge badge-warn">Fallback Cert</span>
                 {/if}
               </div>
               <div class="meta-row" style="margin-top:6px;">
                 <span class="meta-chip num">{formatCount(t.common?.rulesCount, '{n} rules', '{n} 条规则', listener.rules?.length || 0)}</span>
-                {#if listener.strict_sni}
+                {#if (listener.listen_mode || 'tls_auto') === 'tls_auto' && listener.strict_sni}
                   <span class="meta-chip">Strict SNI</span>
+                {/if}
+                {#if listener.bind_interface}
+                  <span class="meta-chip mono">iface {listener.bind_interface}</span>
+                {/if}
+                {#if (listener.bind_addresses || []).length > 0}
+                  <span class="meta-chip mono">bind {listener.bind_addresses.join(', ')}</span>
                 {/if}
                 <span class="meta-chip num">max {listener.max_concurrent_conns}c</span>
               </div>
@@ -1009,7 +1086,7 @@
           </div>
 
           {#if rt?.last_error}
-            <div class="inline-alert inline-alert-danger" role="alert" style="margin-top:10px;">
+            <div class="inline-alert {rt.status === 'running' ? 'inline-alert-warn' : 'inline-alert-danger'}" role="alert" style="margin-top:10px;">
               <Icons name="alert" size={14} />
               <span class="mono break-anywhere">{rt.last_error}</span>
             </div>
@@ -1021,7 +1098,7 @@
                 {#each visibleRules as { rule, rIdx }}
                   {@const certCov = domainMatchesCert(rule.host, settingsJson.acme, dashboard?.certs)}
                   {@const hdrCount = Object.keys(rule.request_headers_set || {}).length + Object.keys(rule.response_headers_set || {}).length}
-                  {@const fullUrl = `https://${rule.host}:${listener.listen_port}${rule.path_prefix}`}
+                  {@const fullUrl = formatRulePublicUrl(listener, rule)}
                   {@const canOpenUrl = listener.enabled && rule.enabled && rule.host && !rule.host.includes('*')}
                   <div class="rule-card entity-card {!rule.enabled ? 'is-disabled' : ''}">
                     <div class="entity-head">
@@ -1419,17 +1496,48 @@
 <EditorDialog
   open={rpDrawerOpen && Boolean(rpDraft)}
   title={`${rpEditIndex >= 0 ? t.edit : t.add} · ${t.nav.reverse_proxy}`}
-  size="sm"
+  size="md"
   busy={saving}
   {t}
   {askConfirm}
   onSubmit={saveListener}
   onClose={() => (rpDrawerOpen = false)}
 >
+  {@const rpMode = rpDraft.listen_mode || 'tls_auto'}
+  {@const rpNeedsWebToggle =
+    rpDraft.open_wan_firewall &&
+    rpMode !== 'http_plain' &&
+    (isReverseProxyNeedsWebPortToggle(rpDraft.listen_port) ||
+      (rpMode === 'tls_auto' && Number(rpDraft.http_redirect_port || 0) > 0 && isReverseProxyNeedsWebPortToggle(rpDraft.http_redirect_port)))}
+  {@const rpHasHardProtectedPort =
+    rpDraft.open_wan_firewall &&
+    rpMode !== 'http_plain' &&
+    ((isReverseProxyBlockedWanPort(rpDraft.listen_port) && !isReverseProxyNeedsWebPortToggle(rpDraft.listen_port)) ||
+      (rpMode === 'tls_auto' &&
+        Number(rpDraft.http_redirect_port || 0) > 0 &&
+        isReverseProxyBlockedWanPort(rpDraft.http_redirect_port) &&
+        !isReverseProxyNeedsWebPortToggle(rpDraft.http_redirect_port)))}
+  {@const rpUses80Or443 =
+    Number(rpDraft.listen_port) === 80 ||
+    Number(rpDraft.listen_port) === 443 ||
+    (rpMode === 'tls_auto' && Number(rpDraft.http_redirect_port || 0) === 80)}
+
   <div class="form-grid">
     <div class="field">
       <label for="rp-name">{t.rp.listenerName}</label>
       <input id="rp-name" type="text" class="mono" bind:value={rpDraft.name} required />
+    </div>
+    <div class="field">
+      <label for="rp-mode">{t.rp.listenMode}</label>
+      <Select
+        id="rp-mode"
+        bind:value={rpDraft.listen_mode}
+        options={[
+          { value: 'tls_auto', label: t.rp.modeTlsAuto },
+          { value: 'http_redirect', label: t.rp.modeHttpRedirect },
+          { value: 'http_plain', label: t.rp.modeHttpPlain },
+        ]}
+      />
     </div>
     <div class="field">
       <label for="rp-port">{t.rp.listenPort}</label>
@@ -1447,22 +1555,143 @@
         ]}
       />
     </div>
+    {#if rpMode === 'tls_auto'}
+      <div class="field">
+        <label for="rp-http-redir">{t.rp.httpRedirectPort}</label>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input id="rp-http-redir" type="number" min="0" max="65535" bind:value={rpDraft.http_redirect_port} />
+          <button
+            type="button"
+            data-dirty="1"
+            class="chip mono {Number(rpDraft.http_redirect_port) === 80 ? 'active' : ''}"
+            onclick={() => (rpDraft.http_redirect_port = Number(rpDraft.http_redirect_port) === 80 ? 0 : 80)}
+          >
+            :80
+          </button>
+        </div>
+      </div>
+    {/if}
+    {#if rpMode === 'http_redirect' || (rpMode === 'tls_auto' && Number(rpDraft.listen_port) === 80)}
+      <div class="field">
+        <label for="rp-redir-target">{t.rp.redirectHttpsPort}</label>
+        <input id="rp-redir-target" type="number" min="0" max="65535" placeholder="443" bind:value={rpDraft.redirect_https_port} />
+      </div>
+    {/if}
     <div class="field">
       <label for="rp-maxc">{t.rp.maxConns}</label>
       <input id="rp-maxc" type="number" min="1" max="4096" bind:value={rpDraft.max_concurrent_conns} required />
     </div>
   </div>
-  {#if rpDraft.open_wan_firewall && isProtectedPort(rpDraft.listen_port)}
-    <div class="inline-alert inline-alert-warn" role="alert" style="margin-bottom:12px;">
+  {#if rpMode === 'tls_auto'}
+    <div class="field-hint" style="margin-top:-4px;margin-bottom:10px;">{t.rp.httpRedirectPortHint}</div>
+  {/if}
+
+  {#if rpMode === 'http_plain'}
+    <div class="inline-alert inline-alert-warn" role="alert" style="margin-bottom:10px;">
+      <Icons name="alert" size={14} />
+      <span>{t.rp.httpPlainWarn}</span>
+    </div>
+  {/if}
+  {#if rpNeedsWebToggle}
+    <div class="inline-alert inline-alert-warn" role="alert" style="margin-bottom:10px;">
+      <Icons name="alert" size={14} />
+      <span>{t.rp.webPortsDisabledWarn}</span>
+    </div>
+  {/if}
+  {#if rpHasHardProtectedPort}
+    <div class="inline-alert inline-alert-danger" role="alert" style="margin-bottom:10px;">
       <Icons name="alert" size={14} />
       <span>{t.rp.protectedPortWarn}</span>
     </div>
   {/if}
+
+  {#if rpUses80Or443 && compatInfo && (compatInfo.is_miwifi || compatInfo.port_80_owners?.length > 0 || compatInfo.port_443_owners?.length > 0)}
+    <div class="subcard" style="margin-bottom:12px;display:grid;gap:6px;font-size:12px;">
+      <div class="row-between">
+        <span style="font-weight:600;color:var(--text-primary);display:flex;align-items:center;gap:6px;">
+          <Icons name="info" size={13} />
+          <span>{t.rp.compatTitle}</span>
+        </span>
+        {#if compatInfo.compat_applied}
+          <span class="badge badge-ok mono">{compatInfo.compat_mode || 'compat'}</span>
+        {/if}
+      </div>
+      {#if compatInfo.port_80_owners?.length > 0}
+        <div class="mono" style="color:var(--text-secondary);">
+          :80 → {compatInfo.port_80_owners.map((o) => `${o.bind_ip} (${o.process_name})`).join(', ')}
+        </div>
+      {/if}
+      {#if compatInfo.port_443_owners?.length > 0}
+        <div class="mono" style="color:var(--text-secondary);">
+          :443 → {compatInfo.port_443_owners.map((o) => `${o.bind_ip} (${o.process_name})`).join(', ')}
+        </div>
+      {/if}
+      {#each compatInfo.warnings || [] as cw}
+        <div style="color:var(--warn-text, var(--text-secondary));">• {cw}</div>
+      {/each}
+      {#if compatInfo.recommended_commands?.length > 0}
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button
+            type="button"
+            class="btn btn-xs"
+            onclick={() => copyVal(compatInfo.recommended_commands[0])}
+          >
+            <Icons name="copy" size={12} />
+            <span>{t.rp.compatCopyCmd}</span>
+          </button>
+          <span class="mono" style="opacity:.85;word-break:break-all;">{compatInfo.recommended_commands[0]}</span>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   <div style="display:grid;gap:4px;">
     <label class="check-row"><input type="checkbox" bind:checked={rpDraft.enabled} /> {t.enabled}</label>
-    <label class="check-row"><input type="checkbox" bind:checked={rpDraft.strict_sni} /> {t.rp.strictSni}</label>
-    <label class="check-row"><input type="checkbox" bind:checked={rpDraft.open_wan_firewall} /> {t.rp.openWan}</label>
+    {#if rpMode === 'tls_auto'}
+      <label class="check-row"><input type="checkbox" bind:checked={rpDraft.strict_sni} /> {t.rp.strictSni}</label>
+    {/if}
+    <label class="check-row">
+      <input
+        type="checkbox"
+        disabled={rpMode === 'http_plain'}
+        checked={rpMode === 'http_plain' ? false : rpDraft.open_wan_firewall}
+        onchange={(ev) => (rpDraft.open_wan_firewall = ev.currentTarget.checked)}
+      />
+      {t.rp.openWan}
+    </label>
   </div>
+
+  <details class="details-card" style="margin-top:10px;" open={Boolean(rpDraft.bind_interface || rpBindAddrsCsv.trim())}>
+    <summary>
+      <span>{lang === 'en' ? 'Advanced Interface / IP Binding' : '高级绑定（网卡 / 指定 IP 共存）'}</span>
+    </summary>
+    <div class="details-body">
+      <div class="form-grid">
+        <div class="field">
+          <label for="rp-bind-iface">{t.rp.bindInterface}</label>
+          <ComboInput id="rp-bind-iface" placeholder="br-lan / tailscale0" options={ifaceOptions} bind:value={rpDraft.bind_interface} />
+        </div>
+        <div class="field">
+          <label for="rp-bind-addrs">{t.rp.bindAddresses}</label>
+          <input id="rp-bind-addrs" type="text" class="mono" placeholder="192.168.31.1, ::" bind:value={rpBindAddrsCsv} />
+        </div>
+      </div>
+      <div class="field-hint" style="margin-top:-2px;">{t.rp.bindAddressesHint}</div>
+      {#if compatInfo?.suggested_bind_addresses?.length > 0}
+        <div class="btn-group" style="margin-top:6px;">
+          <button
+            type="button"
+            data-dirty="1"
+            class="chip mono"
+            onclick={() => (rpBindAddrsCsv = compatInfo.suggested_bind_addresses.join(', '))}
+          >
+            {lang === 'en' ? 'Fill Recommended Coexist IPs:' : '一键填入建议共存 IP：'}
+            {compatInfo.suggested_bind_addresses.join(', ')}
+          </button>
+        </div>
+      {/if}
+    </div>
+  </details>
 </EditorDialog>
 
 <!-- 反代子规则编辑弹窗 -->
@@ -1542,9 +1771,19 @@
     </div>
   </div>
 
+  {@const parentIsHttpPlain =
+    (settingsJson?.reverse_proxy?.[ruleListenerIndex]?.listen_mode || 'tls_auto') === 'http_plain'}
   <div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:10px;">
     <label class="check-row"><input type="checkbox" bind:checked={ruleDraft.enabled} /> {t.enabled}</label>
-    <label class="check-row"><input type="checkbox" bind:checked={ruleDraft.auth_gate} /> {t.rp.authGate}</label>
+    <label class="check-row">
+      <input
+        type="checkbox"
+        disabled={parentIsHttpPlain}
+        checked={parentIsHttpPlain ? false : ruleDraft.auth_gate}
+        onchange={(ev) => (ruleDraft.auth_gate = ev.currentTarget.checked)}
+      />
+      {t.rp.authGate}
+    </label>
   </div>
 
   {#if ruleDraft.auth_gate}

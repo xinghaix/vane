@@ -38,6 +38,201 @@ impl BoundTcpListeners {
     }
 }
 
+/// 灵活 TCP 监听器集合：支持通配双栈、指定网卡（冲突时自动回退至该网卡具体非回环 IP）及显式多 IP 绑定
+pub struct BoundFlexibleTcpListeners {
+    pub listeners: Vec<TcpListener>,
+    pub bound_v4: bool,
+    pub bound_v6: bool,
+    /// 是否绑定了可经 WAN 入站到达的 IPv4（0.0.0.0 或公网单播 IP）
+    pub wan_exposable_v4: bool,
+    /// 是否绑定了可经 WAN 入站到达的 IPv6（:: 或全局单播 IP）
+    pub wan_exposable_v6: bool,
+    pub bound_addrs: Vec<SocketAddr>,
+}
+
+impl BoundFlexibleTcpListeners {
+    pub fn has_v4(&self) -> bool {
+        self.bound_v4
+    }
+    pub fn has_v6(&self) -> bool {
+        self.bound_v6
+    }
+}
+
+fn push_bound_listener(out: &mut BoundFlexibleTcpListeners, listener: TcpListener) {
+    if let Ok(local) = listener.local_addr() {
+        let wan_ok = !crate::config::is_non_wan_bind_ip(local.ip());
+        if local.is_ipv4() {
+            out.bound_v4 = true;
+            if wan_ok {
+                out.wan_exposable_v4 = true;
+            }
+        } else {
+            out.bound_v6 = true;
+            if wan_ok {
+                out.wan_exposable_v6 = true;
+            }
+        }
+        out.bound_addrs.push(local);
+    }
+    out.listeners.push(listener);
+}
+
+/// 灵活绑定反向代理 TCP 监听器：
+/// - `bind_addresses` 非空：按显式 IP 逐个绑定（可与小米系统 nginx 保留的 `127.0.0.1:80` 零冲突共存）；
+/// - `bind_addresses` 为空且 `iface` 非空：先尝试按网卡通配绑定，若因本机回环已占端口返回 `AddrInUse`，
+///   自动回退绑定该网卡的具体非回环地址；
+/// - 两者皆空：标准 `0.0.0.0` + `[::]`（`IPV6_V6ONLY=1`）双栈绑定。
+pub fn bind_flexible_tcp(
+    port: u16,
+    mode: StackMode,
+    iface: &str,
+    bind_addresses: &[IpAddr],
+    reuse_port: bool,
+) -> io::Result<BoundFlexibleTcpListeners> {
+    let mut out = BoundFlexibleTcpListeners {
+        listeners: Vec::new(),
+        bound_v4: false,
+        bound_v6: false,
+        wan_exposable_v4: false,
+        wan_exposable_v6: false,
+        bound_addrs: Vec::new(),
+    };
+
+    if !bind_addresses.is_empty() {
+        let mut last_err = None;
+        for &ip in bind_addresses {
+            match (mode, ip) {
+                (StackMode::Ipv4Only, IpAddr::V6(_)) | (StackMode::Ipv6Only, IpAddr::V4(_)) => continue,
+                _ => {}
+            }
+            let domain = if ip.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
+            let v6_only = ip.is_ipv6();
+            match bind_single_tcp(domain, SocketAddr::new(ip, port), v6_only, iface, reuse_port) {
+                Ok(l) => push_bound_listener(&mut out, l),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if out.listeners.is_empty() {
+            return Err(last_err.unwrap_or_else(|| io::Error::other("未绑定任何显式监听地址")));
+        }
+        return Ok(out);
+    }
+
+    if !iface.is_empty() {
+        let mut last_err = None;
+        if matches!(mode, StackMode::Dual | StackMode::Ipv4Only) {
+            match bind_single_tcp(
+                Domain::IPV4,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                false,
+                iface,
+                reuse_port,
+            ) {
+                Ok(l) => push_bound_listener(&mut out, l),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    // 常见于路由器系统 nginx 仅监听 127.0.0.1:80 时，内核拒绝 0.0.0.0:80 通配绑定；
+                    // 自动回退为绑定目标网卡的非回环具体 IPv4 地址，实现零冲突共存。
+                    let mut fallback_bound = false;
+                    if let Some(entry) = crate::daemon::netlink_ip::list_interface_addresses().remove(iface) {
+                        for v4 in entry.ipv4 {
+                            if v4.is_loopback() || v4.is_unspecified() {
+                                continue;
+                            }
+                            match bind_single_tcp(
+                                Domain::IPV4,
+                                SocketAddr::new(IpAddr::V4(v4), port),
+                                false,
+                                iface,
+                                reuse_port,
+                            ) {
+                                Ok(l) => {
+                                    push_bound_listener(&mut out, l);
+                                    fallback_bound = true;
+                                }
+                                Err(err) => last_err = Some(err),
+                            }
+                        }
+                    }
+                    if fallback_bound {
+                        crate::logger::log(
+                            crate::logger::Level::Info,
+                            "reverse_proxy",
+                            &format!(
+                                "端口 {} 通配 IPv4 绑定存在冲突（可能本机回环已占用），已自动回退为仅绑定网卡 {} 的具体 IPv4 地址",
+                                port, iface
+                            ),
+                        );
+                    } else if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if matches!(mode, StackMode::Dual | StackMode::Ipv6Only) {
+            match bind_single_tcp(
+                Domain::IPV6,
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+                true,
+                iface,
+                reuse_port,
+            ) {
+                Ok(l) => push_bound_listener(&mut out, l),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    let mut fallback_bound = false;
+                    if let Some(entry) = crate::daemon::netlink_ip::list_interface_addresses().remove(iface) {
+                        for v6 in entry.ipv6 {
+                            let is_ll = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                            if v6.is_loopback() || v6.is_unspecified() || is_ll {
+                                continue;
+                            }
+                            match bind_single_tcp(
+                                Domain::IPV6,
+                                SocketAddr::new(IpAddr::V6(v6), port),
+                                true,
+                                iface,
+                                reuse_port,
+                            ) {
+                                Ok(l) => {
+                                    push_bound_listener(&mut out, l);
+                                    fallback_bound = true;
+                                }
+                                Err(err) => last_err = Some(err),
+                            }
+                        }
+                    }
+                    if fallback_bound {
+                        crate::logger::log(
+                            crate::logger::Level::Info,
+                            "reverse_proxy",
+                            &format!(
+                                "端口 {} 通配 IPv6 绑定存在冲突，已自动回退为仅绑定网卡 {} 的具体 IPv6 地址",
+                                port, iface
+                            ),
+                        );
+                    } else if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if out.listeners.is_empty() {
+            return Err(last_err.unwrap_or_else(|| io::Error::other("未绑定任何网卡协议栈")));
+        }
+        return Ok(out);
+    }
+
+    let bound = bind_dual_stack_tcp_with_reuse_port(port, mode, "", reuse_port)?;
+    for l in [bound.v4, bound.v6].into_iter().flatten() {
+        push_bound_listener(&mut out, l);
+    }
+    Ok(out)
+}
+
 /// 将底层 Socket 绑定到指定网卡（Linux 使用 SO_BINDTODEVICE，macOS 使用 IP_BOUND_IF / IPV6_BOUND_IF）
 pub fn bind_socket_to_interface(socket: &Socket, domain: Domain, iface: &str) -> io::Result<()> {
     if iface.is_empty() {

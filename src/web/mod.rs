@@ -732,6 +732,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(auth_routes)
         .route("/api/dashboard", get(api_dashboard))
         .route("/api/system/network-info", get(api_system_network_info))
+        .route("/api/system/compat", get(api_system_compat))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/modules", put(api_put_modules))
@@ -2907,6 +2908,27 @@ async fn api_system_network_info(State(state): State<Arc<AppState>>, headers: He
     .into_response()
 }
 
+/// 只读诊断路由器固件兼容状态（小米 MiWiFi nginx 监听、80/443 占用进程、messagingagent 与建议 CLI 命令；绝不经 Web 修改宿主 /etc/nginx）
+async fn api_system_compat(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_full_admin(&state, &headers) {
+        return *resp;
+    }
+    let backup_dir = crate::compat::miwifi::default_backup_dir(&state.config_path);
+    let report = tokio::task::spawn_blocking(move || {
+        crate::compat::miwifi::inspect_miwifi(None, None, &backup_dir)
+    })
+    .await
+    .ok();
+    match report {
+        Some(r) => Json(serde_json::json!({ "miwifi": r })).into_response(),
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "读取系统兼容诊断失败" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_get_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3019,7 +3041,8 @@ async fn api_put_settings(
     next_cfg.admin.update_signing_public_key = current_cfg.admin.update_signing_public_key.clone();
     next_cfg.admin.allow_cron_exec = current_cfg.admin.allow_cron_exec;
 
-    // VANE-M03：修改管理面安全边界字段（含双向 password_login_enabled、secret_path、Origin/监听/用户名/TLS 路径）前强制二次验证
+    // VANE-M03：修改管理面安全边界字段（含双向 password_login_enabled、secret_path、Origin/监听/用户名/TLS 路径）或启用 WAN 80/443 豁免前强制二次验证
+    let enable_wan_web_ports = !current_cfg.firewall.allow_wan_web_ports && next_cfg.firewall.allow_wan_web_ports;
     let sensitive_admin_changed = next_cfg.admin.password_login_enabled != current_cfg.admin.password_login_enabled
         || next_cfg.admin.secret_path != current_cfg.admin.secret_path
         || next_cfg.admin.extra_allowed_origins != current_cfg.admin.extra_allowed_origins
@@ -3027,7 +3050,8 @@ async fn api_put_settings(
         || next_cfg.admin.listen_lan != current_cfg.admin.listen_lan
         || next_cfg.admin.username != current_cfg.admin.username
         || next_cfg.admin.tls_cert_path != current_cfg.admin.tls_cert_path
-        || next_cfg.admin.tls_key_path != current_cfg.admin.tls_key_path;
+        || next_cfg.admin.tls_key_path != current_cfg.admin.tls_key_path
+        || enable_wan_web_ports;
     if sensitive_admin_changed {
         let require_mfa = crate::security::auth::admin_has_mfa_enabled(&current_cfg.admin);
         if let Err(err) = consume_reauth_token_checked(
@@ -3038,11 +3062,12 @@ async fn api_put_settings(
             peer.ip(),
             require_mfa,
         ) {
-            return reauth_error_response(
-                err,
-                require_mfa,
-                "修改管理员认证、入口路径、受信 Origin 或监听/证书等敏感安全设置前需要完成二次身份验证",
-            );
+            let msg = if enable_wan_web_ports {
+                "开启防火墙 WAN 80/443 反代放行许可前需要完成二次身份验证"
+            } else {
+                "修改管理员认证、入口路径、受信 Origin 或监听/证书等敏感安全设置前需要完成二次身份验证"
+            };
+            return reauth_error_response(err, require_mfa, msg);
         }
     }
 
@@ -4658,6 +4683,9 @@ fn detect_backup_security_downgrades(current: &Config, restored: &Config) -> Vec
     }
     if !current.admin.allow_cron_exec && restored.admin.allow_cron_exec {
         downgrades.push("enable_allow_cron_exec".to_string());
+    }
+    if !current.firewall.allow_wan_web_ports && restored.firewall.allow_wan_web_ports {
+        downgrades.push("enable_allow_wan_web_ports".to_string());
     }
     if !current.admin.allow_manual_update_upload && restored.admin.allow_manual_update_upload {
         downgrades.push("enable_allow_manual_update_upload".to_string());
@@ -7941,6 +7969,138 @@ mod tests {
         assert_eq!(blocked_list.status(), StatusCode::FORBIDDEN);
         assert!(String::from_utf8_lossy(&to_bytes(blocked_list.into_body(), 4096).await.unwrap())
             .contains("MODULE_REAUTH_REQUIRED"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn system_compat_endpoint_and_allow_wan_web_ports_step_up_reauth() {
+        let dir = std::env::temp_dir().join(format!("vane_compat_api_{}", crate::config::random_nonce()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (app, state) = make_test_app_with_secret_path(&dir, "/").await;
+
+        // 未登录访问 /api/system/compat 必须返回 401
+        let unauth = app
+            .clone()
+            .oneshot(trusted_request().uri("/api/system/compat").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 登录并完成首次改密
+        let login_r = app
+            .clone()
+            .oneshot(
+                trusted_request()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"username":"admin","password":"admin321"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let init_ck = login_r.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let ch_r = app
+            .clone()
+            .oneshot(
+                trusted_request()
+                    .method("POST")
+                    .uri("/api/auth/change-password")
+                    .header(header::COOKIE, &init_ck)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"current_password":"admin321","new_password":"Admin#Strong99"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ch_r.status(), StatusCode::OK);
+        let admin_ck = ch_r.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 已登录查询 /api/system/compat 正常返回只读诊断 JSON
+        let compat_r = app
+            .clone()
+            .oneshot(
+                trusted_request()
+                    .uri("/api/system/compat")
+                    .header(header::COOKIE, &admin_ck)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(compat_r.status(), StatusCode::OK);
+        let compat_j: serde_json::Value =
+            serde_json::from_slice(&to_bytes(compat_r.into_body(), 65_536).await.unwrap()).unwrap();
+        assert!(compat_j["miwifi"]["suggested_backup_port"].as_u64().unwrap_or(0) > 0);
+
+        // 在 Web 设置中开启 firewall.allow_wan_web_ports 必须触发 REAUTH_REQUIRED
+        let mut cfg_val = state.vault.masked_config_json(&state.config.load());
+        cfg_val["firewall"]["allow_wan_web_ports"] = serde_json::json!(true);
+        let denied = app
+            .clone()
+            .oneshot(
+                trusted_request()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(header::COOKIE, &admin_ck)
+                    .header("content-type", "application/json")
+                    .body(Body::from(cfg_val.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let denied_txt = String::from_utf8_lossy(&to_bytes(denied.into_body(), 4096).await.unwrap()).to_string();
+        assert!(denied_txt.contains("REAUTH_REQUIRED"), "{denied_txt}");
+
+        // 完成二次验证后即可成功开启 firewall.allow_wan_web_ports
+        let reauth_r = app
+            .clone()
+            .oneshot(
+                trusted_request()
+                    .method("POST")
+                    .uri("/api/auth/reauth/verify")
+                    .header(header::COOKIE, &admin_ck)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"method":"password","password":"Admin#Strong99"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reauth_r.status(), StatusCode::OK);
+        let reauth_j: serde_json::Value =
+            serde_json::from_slice(&to_bytes(reauth_r.into_body(), 4096).await.unwrap()).unwrap();
+        let reauth_tok = reauth_j["reauth_token"].as_str().unwrap().to_string();
+
+        let ok_r = app
+            .clone()
+            .oneshot(
+                trusted_request()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(header::COOKIE, &admin_ck)
+                    .header("x-vane-reauth-token", &reauth_tok)
+                    .header("content-type", "application/json")
+                    .body(Body::from(cfg_val.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_r.status(), StatusCode::OK);
+        assert!(state.config.load().firewall.allow_wan_web_ports);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

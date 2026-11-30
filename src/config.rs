@@ -336,6 +336,10 @@ pub struct FirewallConfig {
     pub backend: String,
     pub wan_interfaces: Vec<String>,
     pub lan_interfaces: Vec<String>,
+    /// 允许反向代理监听器在 WAN INPUT 放行标准 Web 端口 80 / 443（默认 false；仅豁免 reverse_proxy，
+    /// 不影响 port_forwards / kernel_dnat 与本机上游 SSRF 防护，开启需通过二次验证）
+    #[serde(default)]
+    pub allow_wan_web_ports: bool,
 }
 
 impl Default for FirewallConfig {
@@ -345,6 +349,7 @@ impl Default for FirewallConfig {
             backend: "auto".into(),
             wan_interfaces: vec!["pppoe-wan".into()],
             lan_interfaces: vec!["br-lan".into()],
+            allow_wan_web_ports: false,
         }
     }
 }
@@ -654,7 +659,17 @@ pub struct ReverseProxyConfig {
     pub name: String,
     pub enabled: bool,
     pub stack: String,
+    /// 监听模式：tls_auto（HTTPS + 明文自动 308 跳转，默认）| http_redirect（纯 HTTP 308 跳转 HTTPS）| http_plain（纯明文内网反代）
+    pub listen_mode: String,
     pub listen_port: u16,
+    /// 可选：为 tls_auto 监听器自动挂载伴生明文 HTTP 重定向端口（如 443 监听器填 80），共享同一套域名规则；0 表示不启用
+    pub http_redirect_port: u16,
+    /// 可选：明文 HTTP 308 跳转目标 HTTPS 端口；0 表示自动（tls_auto 非 80 端口用自身 listen_port，http_redirect 或 80 端口默认 443）
+    pub redirect_https_port: u16,
+    /// 可选：限定监听的网卡（如 br-lan / tailscale0 / pppoe-wan），留空表示全部网卡
+    pub bind_interface: String,
+    /// 可选：显式绑定 IP 列表（如 ["192.168.31.1", "100.83.68.168", "::"]），用于与保留 127.0.0.1:80 的小米系统 nginx 零冲突共存；留空表示双栈通配绑定
+    pub bind_addresses: Vec<String>,
     pub strict_sni: bool,
     pub open_wan_firewall: bool,
     pub max_concurrent_conns: usize,
@@ -667,11 +682,29 @@ impl Default for ReverseProxyConfig {
             name: String::new(),
             enabled: true,
             stack: "dual".into(),
+            listen_mode: "tls_auto".into(),
             listen_port: 8443,
+            http_redirect_port: 0,
+            redirect_https_port: 0,
+            bind_interface: String::new(),
+            bind_addresses: Vec::new(),
             strict_sni: true,
             open_wan_firewall: true,
             max_concurrent_conns: 256,
             rules: Vec::new(),
+        }
+    }
+}
+
+impl ReverseProxyConfig {
+    /// 计算明文 HTTP 收到匹配请求时应 308 跳转的目标 HTTPS 端口
+    pub fn effective_redirect_https_port(&self) -> u16 {
+        if self.redirect_https_port != 0 {
+            self.redirect_https_port
+        } else if self.listen_mode == "http_redirect" || self.listen_port == 80 {
+            443
+        } else {
+            self.listen_port
         }
     }
 }
@@ -1584,14 +1617,137 @@ impl Config {
             validate_name("reverse_proxy.name", &r.name)?;
             unique(&mut names, "reverse_proxy", &r.name)?;
             validate_stack(&r.stack)?;
+            if !matches!(r.listen_mode.as_str(), "tls_auto" | "http_redirect" | "http_plain") {
+                return Err(format!(
+                    "reverse_proxy.{}.listen_mode 非法: {}（仅支持 tls_auto / http_redirect / http_plain）",
+                    r.name, r.listen_mode
+                ));
+            }
             if r.listen_port == 0 {
                 return Err(format!("reverse_proxy.{} 禁止使用 0 端口", r.name));
             }
             if admin_ports.contains(&r.listen_port) {
                 return Err(format!("安全底线拦截：reverse_proxy.{} 端口 {} 与管理端口冲突", r.name, r.listen_port));
             }
+            if !r.bind_interface.is_empty() {
+                crate::firewall::validate_iface_name(&r.bind_interface)?;
+            }
+            if r.bind_addresses.len() > 16 {
+                return Err(format!("reverse_proxy.{}.bind_addresses 最多支持 16 个绑定地址", r.name));
+            }
+            let mut parsed_bind_addrs: Vec<IpAddr> = Vec::with_capacity(r.bind_addresses.len());
+            for raw_addr in &r.bind_addresses {
+                let ip: IpAddr = raw_addr
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .parse()
+                    .map_err(|_| format!("reverse_proxy.{}.bind_addresses 包含非法 IP: {}", r.name, raw_addr))?;
+                let bad_bind = match ip {
+                    IpAddr::V4(v4) => {
+                        v4.is_multicast() || v4.is_broadcast() || (!v4.is_unspecified() && v4.octets()[0] == 0)
+                    }
+                    IpAddr::V6(v6) => v6.is_multicast(),
+                };
+                if bad_bind {
+                    return Err(format!("reverse_proxy.{}.bind_addresses 不允许绑定地址: {}", r.name, raw_addr));
+                }
+                if r.stack == "ipv4_only" && ip.is_ipv6() {
+                    return Err(format!(
+                        "reverse_proxy.{} 协议栈为 ipv4_only，bind_addresses 不能包含 IPv6 地址 {}",
+                        r.name, raw_addr
+                    ));
+                }
+                if r.stack == "ipv6_only" && ip.is_ipv4() {
+                    return Err(format!(
+                        "reverse_proxy.{} 协议栈为 ipv6_only，bind_addresses 不能包含 IPv4 地址 {}",
+                        r.name, raw_addr
+                    ));
+                }
+                if parsed_bind_addrs.contains(&ip) {
+                    return Err(format!("reverse_proxy.{}.bind_addresses 包含重复地址: {}", r.name, raw_addr));
+                }
+                parsed_bind_addrs.push(ip);
+            }
+            if r.listen_mode == "http_plain" {
+                if r.open_wan_firewall {
+                    return Err(format!(
+                        "安全底线拦截：reverse_proxy.{} 处于 http_plain 明文模式，仅限局域网/私网使用，禁止自动开放 WAN 防火墙",
+                        r.name
+                    ));
+                }
+                if r.http_redirect_port != 0 {
+                    return Err(format!(
+                        "reverse_proxy.{} 处于 http_plain 模式，不能同时配置伴生 http_redirect_port",
+                        r.name
+                    ));
+                }
+                if r.rules.iter().any(|rule| rule.enabled && rule.auth_gate) {
+                    return Err(format!(
+                        "安全底线拦截：reverse_proxy.{} 处于 http_plain 明文模式，禁止启用认证门禁 (auth_gate) 以防凭据明文传输",
+                        r.name
+                    ));
+                }
+            }
+            if r.listen_mode == "http_redirect" && r.http_redirect_port != 0 {
+                return Err(format!(
+                    "reverse_proxy.{} 处于 http_redirect 模式，无需再配置伴生 http_redirect_port",
+                    r.name
+                ));
+            }
+            if r.http_redirect_port != 0 {
+                if r.http_redirect_port == r.listen_port {
+                    return Err(format!(
+                        "reverse_proxy.{}.http_redirect_port ({}) 不能与主 listen_port 相同",
+                        r.name, r.http_redirect_port
+                    ));
+                }
+                if admin_ports.contains(&r.http_redirect_port) {
+                    return Err(format!(
+                        "安全底线拦截：reverse_proxy.{} 伴生端口 {} 与管理端口冲突",
+                        r.name, r.http_redirect_port
+                    ));
+                }
+            }
+            let check_wan_web_bind_scope = |port: u16| -> Result<(), String> {
+                if crate::firewall::WEB_GATEWAY_PORTS.contains(&port) {
+                    if !r.bind_interface.is_empty()
+                        && !self.firewall.wan_interfaces.iter().any(|w| w == &r.bind_interface)
+                    {
+                        return Err(format!(
+                            "安全底线拦截：reverse_proxy.{} 绑定在非 WAN 网卡 {} 上时禁止自动开放 WAN {} 端口（防止暴露本机其他服务），请关闭 open_wan_firewall 或清空 bind_interface",
+                            r.name, r.bind_interface, port
+                        ));
+                    }
+                    if !parsed_bind_addrs.is_empty()
+                        && parsed_bind_addrs.iter().all(|ip| is_non_wan_bind_ip(*ip))
+                    {
+                        return Err(format!(
+                            "安全底线拦截：reverse_proxy.{} 仅绑定内网/回环地址时禁止自动开放 WAN {} 端口，请关闭 open_wan_firewall 或包含通配/公网绑定地址",
+                            r.name, port
+                        ));
+                    }
+                }
+                Ok(())
+            };
             if r.open_wan_firewall {
-                crate::firewall::validate_wan_input_ports(r.listen_port, &admin_ports, "wan")?;
+                crate::firewall::validate_wan_input_ports_for_module(
+                    r.listen_port,
+                    &admin_ports,
+                    "wan",
+                    "reverse_proxy",
+                    self.firewall.allow_wan_web_ports,
+                )?;
+                check_wan_web_bind_scope(r.listen_port)?;
+                if r.http_redirect_port != 0 {
+                    crate::firewall::validate_wan_input_ports_for_module(
+                        r.http_redirect_port,
+                        &admin_ports,
+                        "wan",
+                        "reverse_proxy",
+                        self.firewall.allow_wan_web_ports,
+                    )?;
+                    check_wan_web_bind_scope(r.http_redirect_port)?;
+                }
             }
             range("reverse_proxy.max_concurrent_conns", r.max_concurrent_conns as u64, 1, 4096)?;
             if r.enabled {
@@ -1599,6 +1755,12 @@ impl Config {
                     return Err(format!("端口冲突: {}", r.listen_port));
                 }
                 used_ports.push((r.listen_port, "tcp"));
+                if r.http_redirect_port != 0 {
+                    if used_ports.iter().any(|(p, k)| *p == r.http_redirect_port && *k == "tcp") {
+                        return Err(format!("伴生 HTTP 跳转端口冲突: {}", r.http_redirect_port));
+                    }
+                    used_ports.push((r.http_redirect_port, "tcp"));
+                }
             }
             for (ri, rule) in r.rules.iter().enumerate() {
                 validate_rule(&r.name, ri, rule, vault, &all_admin_listeners)
@@ -1879,6 +2041,32 @@ fn proto_kinds(p: &str) -> Vec<&'static str> {
         "tcp" => vec!["tcp"],
         "udp" => vec!["udp"],
         _ => vec!["tcp", "udp"],
+    }
+}
+
+/// 判定绑定 IP 是否为非公网（仅回环/私网/CGNAT/链路本地/ULA）地址；0.0.0.0 与 :: 通配地址视为覆盖 WAN，返回 false
+pub fn is_non_wan_bind_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                return false;
+            }
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64; // 100.64.0.0/10 (Tailscale / CGNAT)
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return false;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_wan_bind_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_ll = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            v6.is_loopback() || is_ula || is_ll
+        }
     }
 }
 
@@ -2894,5 +3082,98 @@ mod tests {
         std::os::unix::fs::symlink(&p, &sym).unwrap();
         assert!(load_or_init(&sym).is_err());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn reverse_proxy_web_ports_modes_and_bind_validations() {
+        // 1) effective_redirect_https_port 修复 listen_port=80 误跳 :80 问题
+        let rp80 = ReverseProxyConfig {
+            listen_port: 80,
+            ..Default::default()
+        };
+        assert_eq!(rp80.effective_redirect_https_port(), 443);
+        let rp443 = ReverseProxyConfig {
+            listen_port: 443,
+            http_redirect_port: 80,
+            ..Default::default()
+        };
+        assert_eq!(rp443.effective_redirect_https_port(), 443);
+        let rp8443 = ReverseProxyConfig {
+            listen_port: 8443,
+            http_redirect_port: 80,
+            ..Default::default()
+        };
+        assert_eq!(rp8443.effective_redirect_https_port(), 8443);
+        let rp_custom = ReverseProxyConfig {
+            listen_mode: "http_redirect".into(),
+            listen_port: 80,
+            redirect_https_port: 9443,
+            ..Default::default()
+        };
+        assert_eq!(rp_custom.effective_redirect_https_port(), 9443);
+
+        // 2) allow_wan_web_ports 控制 WAN 80/443，且仅限非纯内网绑定
+        let mut c = Config::default();
+        c.reverse_proxy.push(ReverseProxyConfig {
+            name: "web_main".into(),
+            listen_port: 443,
+            http_redirect_port: 80,
+            open_wan_firewall: true,
+            ..Default::default()
+        });
+        assert!(c.validate().is_err(), "default allow_wan_web_ports=false must reject 80/443 WAN");
+        c.firewall.allow_wan_web_ports = true;
+        c.validate().unwrap();
+
+        // 仅绑定 LAN/Tailscale 内网地址时禁止 open_wan_firewall=true 开放 WAN 80/443
+        c.reverse_proxy[0].bind_addresses = vec!["192.168.31.1".into(), "100.83.68.168".into()];
+        assert!(c.validate().is_err());
+        // 包含 IPv6 通配 :: 时允许（仅对 IPv6 放行）
+        c.reverse_proxy[0].bind_addresses.push("::".into());
+        c.validate().unwrap();
+        // 关闭 open_wan_firewall 时纯内网绑定完全允许
+        c.reverse_proxy[0].bind_addresses = vec!["192.168.31.1".into()];
+        c.reverse_proxy[0].open_wan_firewall = false;
+        c.validate().unwrap();
+
+        // 3) http_plain 安全底线：禁止 open_wan_firewall、禁止 http_redirect_port、禁止 auth_gate
+        let mut plain_cfg = Config::default();
+        plain_cfg.firewall.allow_wan_web_ports = true;
+        plain_cfg.reverse_proxy.push(ReverseProxyConfig {
+            name: "lan_http".into(),
+            listen_mode: "http_plain".into(),
+            listen_port: 80,
+            open_wan_firewall: true,
+            ..Default::default()
+        });
+        assert!(plain_cfg.validate().is_err());
+        plain_cfg.reverse_proxy[0].open_wan_firewall = false;
+        plain_cfg.reverse_proxy[0].rules.push(ReverseProxyRule {
+            host: "lan.example.com".into(),
+            upstream: "http://192.168.31.50:8080".into(),
+            auth_gate: true,
+            ..Default::default()
+        });
+        assert!(plain_cfg.validate().is_err(), "http_plain must reject auth_gate");
+        plain_cfg.reverse_proxy[0].rules[0].auth_gate = false;
+        plain_cfg.validate().unwrap();
+
+        // 4) 伴生 http_redirect_port 端口冲突校验
+        let mut col = Config::default();
+        col.reverse_proxy.push(ReverseProxyConfig {
+            name: "https_a".into(),
+            listen_port: 443,
+            http_redirect_port: 80,
+            open_wan_firewall: false,
+            ..Default::default()
+        });
+        col.reverse_proxy.push(ReverseProxyConfig {
+            name: "http_b".into(),
+            listen_mode: "http_redirect".into(),
+            listen_port: 80,
+            open_wan_firewall: false,
+            ..Default::default()
+        });
+        assert!(col.validate().is_err());
     }
 }

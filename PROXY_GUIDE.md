@@ -6,6 +6,12 @@
 
 入站 Host / HTTP2 :authority 必须与 TLS SNI 一致，HTTP/1 绝对形式 URI、重复 Host 和不匹配 authority 会拒绝。明文 HTTP 只为配置中匹配的域名/路径返回 HTTPS 308；保留合法路径和查询串，不反射任意 Host。
 
+监听器支持三种模式（`listen_mode`）与灵活绑定：
+- `tls_auto`（默认）：单端口 TLS + 明文 308 跳转；可配置伴生 `http_redirect_port`（如 443 监听器伴生 `80`）共享一套域名规则，伴生端口绑定失败时严格隔离、不拖垮主 HTTPS 服务。
+- `http_redirect`：纯 HTTP→HTTPS 308 跳转监听器，通过 `redirect_https_port`（默认 `443`）指定目标端口（当 `listen_port == 80` 时默认跳 443，不拼 `:80`）。
+- `http_plain`：纯明文 HTTP 反代（仅限局域网/私网使用，强制禁止 `open_wan_firewall = true` 与 `auth_gate = true`，并写入 `x-forwarded-proto: http`）。
+- 绑定控制：支持 `bind_interface`（通配冲突时自动回退至该网卡非回环具体 IP）与 `bind_addresses`（如 `["192.168.31.1", "100.83.68.168", "::"]`），可与保留 `127.0.0.1:80` 的小米路由器系统 `nginx` 零冲突共存；配套提供 `vane compat miwifi inspect|apply|restore` 事务化安全迁移工具。
+
 静态响应、跳转和代理规则都应用响应头配置。上游 HTTP 使用 HTTP/1.1；不支持 HTTP/2 extended CONNECT，不能将它当作普通 WebSocket 升级使用。目前每个请求独立连接上游，不做连接池复用。
 
 ## 头部与凭据
